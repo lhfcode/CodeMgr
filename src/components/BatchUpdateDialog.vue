@@ -171,7 +171,15 @@ const summary = computed(() => {
               {{ p.name }}
             </n-checkbox>
             <n-tag
-              v-if="predictions[p.path] !== undefined && predictions[p.path] >= 0"
+              v-if="p.vcs !== 'git'"
+              size="small"
+              round
+              :bordered="false"
+            >
+              svn 无法预判
+            </n-tag>
+            <n-tag
+              v-else-if="predictions[p.path] !== undefined && predictions[p.path] >= 0"
               size="small"
               round
               :type="predictions[p.path] > 0 ? 'error' : 'success'"

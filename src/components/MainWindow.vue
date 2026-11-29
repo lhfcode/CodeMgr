@@ -82,13 +82,15 @@ async function handleDropPaths(paths: string[]) {
   let added = 0;
   for (const p of paths) {
     try {
-      const vcs = await api.detectVcs(p);
-      if (!vcs) continue;
-      const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+      const detected = await api.detectVcs(p);
+      if (!detected) continue;
+      // 用向上定位到的仓库根登记（拖入子目录/文件时路径才正确）
+      const name =
+        detected.root.split(/[\\/]/).filter(Boolean).pop() || detected.root;
       const ok = await projectStore.addProject({
         name,
-        path: p,
-        vcs: vcs as "git" | "svn",
+        path: detected.root,
+        vcs: detected.vcs as "git" | "svn",
         group: "",
         alias: "",
         color: "",

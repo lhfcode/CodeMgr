@@ -4,6 +4,7 @@
  */
 import { onMounted, reactive, ref, watch } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type AppSettings, type UpdateLogEntry } from "../api";
 import { useSettingsStore } from "../stores/settings";
 import { checkNewVersion } from "../version";
@@ -99,7 +100,10 @@ async function checkUpdate() {
 
 function openDownload() {
   if (updateResult.value) {
-    window.open(updateResult.value.url);
+    // Tauri WebView 内 window.open 不可靠，用 opener 插件交给系统浏览器
+    openUrl(updateResult.value.url).catch((e) =>
+      window.$message?.error(String(e)),
+    );
   }
 }
 </script>

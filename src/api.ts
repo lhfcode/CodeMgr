@@ -88,6 +88,11 @@ export interface ScanHit {
   vcs: string;
 }
 
+export interface DetectedVcs {
+  vcs: string;
+  root: string;
+}
+
 export interface ToolsInfo {
   svn_path: string | null;
   vscode_path: string | null;
@@ -144,7 +149,7 @@ export const api = {
   loadSettings: () => invoke<AppSettings>("load_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<void>("save_settings", { newSettings: settings }),
-  detectVcs: (path: string) => invoke<string | null>("detect_vcs", { path }),
+  detectVcs: (path: string) => invoke<DetectedVcs | null>("detect_vcs", { path }),
   scanRepositories: (root: string, depth: number) =>
     invoke<ScanHit[]>("scan_repositories", { root, depth }),
   getStatus: (path: string, vcs: string) =>

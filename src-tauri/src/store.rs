@@ -53,5 +53,8 @@ fn write_json<T: serde::Serialize + ?Sized>(path: &std::path::Path, value: &T) -
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    // 原子写：先写临时文件再 rename，避免进程崩溃损坏数据文件
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }

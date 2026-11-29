@@ -63,6 +63,13 @@ async function unresolve(file: string) {
   }
 }
 
+/** 逐个恢复本会话解决的冲突文件 */
+async function unresolveAll() {
+  for (const f of [...resolvedFiles.value]) {
+    await unresolve(f);
+  }
+}
+
 /** 一键自动解决（对全部文本冲突文件） */
 async function autoResolveAll() {
   autoRunning.value = true;
@@ -169,10 +176,10 @@ function openEditor() {
             v-if="resolvedFiles.length > 0"
             size="tiny"
             block
-            @click="unresolve(resolvedFiles[0])"
-            title="恢复最近解决的冲突文件"
+            @click="unresolveAll"
+            title="将已解决的冲突文件恢复到冲突状态"
           >
-            撤销（{{ resolvedFiles.length }} 个已解决）
+            恢复冲突（{{ resolvedFiles.length }} 个已解决）
           </n-button>
         </n-space>
         <div

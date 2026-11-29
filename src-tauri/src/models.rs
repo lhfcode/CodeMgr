@@ -143,6 +143,13 @@ pub struct ScanHit {
     pub vcs: String,
 }
 
+/// detect_vcs 的探测结果：类型 + 仓库根路径
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedVcs {
+    pub vcs: String,
+    pub root: String,
+}
+
 /// 命令执行结果（用于更新/提交等操作的输出展示）
 #[derive(Debug, Clone, Serialize)]
 pub struct OpResult {

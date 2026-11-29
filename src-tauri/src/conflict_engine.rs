@@ -28,9 +28,16 @@ fn lines_equal_ignoring_ws(a: &str, b: &str) -> bool {
 }
 
 /// 检查 needle 行序列是否作为连续行出现在 haystack 行列表中
+/// 全空白或过短的单行内容不算命中（空行/短词在 base 中几乎必然出现，误判率高）
 fn contains_subsequence(haystack: &[&str], needle: &[&str]) -> bool {
     if needle.is_empty() {
         return true;
+    }
+    if needle.iter().all(|l| l.trim().is_empty()) {
+        return false;
+    }
+    if needle.len() == 1 && needle[0].trim().chars().count() < 5 {
+        return false;
     }
     if needle.len() > haystack.len() {
         return false;

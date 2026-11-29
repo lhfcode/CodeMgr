@@ -50,6 +50,8 @@ pub async fn run(
 ) -> Result<CmdOutput, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
+    // 隔离 stdin：防止 git（gpg 签名）/ svn（凭据提示）等待交互输入而挂起
+    cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

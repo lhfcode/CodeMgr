@@ -83,16 +83,18 @@ async function addManual() {
   const p = manualPath.value.trim();
   if (!p) return;
   try {
-    const vcs = await api.detectVcs(p);
-    if (!vcs) {
+    const detected = await api.detectVcs(p);
+    if (!detected) {
       window.$message?.error("该目录不是 git 或 svn 仓库（未找到 .git / .svn）");
       return;
     }
-    const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+    // 用向上定位到的仓库根登记
+    const name =
+      detected.root.split(/[\\/]/).filter(Boolean).pop() || detected.root;
     const ok = await projectStore.addProject({
       name,
-      path: p,
-      vcs: vcs as "git" | "svn",
+      path: detected.root,
+      vcs: detected.vcs as "git" | "svn",
       group: group.value ?? "",
       alias: "",
       color: "",

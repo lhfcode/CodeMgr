@@ -510,12 +510,9 @@ pub fn dir_size_bytes(dir: &std::path::Path) -> u64 {
 }
 
 /// git 仓库诊断：体积 / 最近提交 / 不活跃分支(>90天) / 本地远程重名分支
+/// 注意：size_mb 由调用方以 spawn_blocking 计算后填入（避免阻塞 async runtime）
 pub async fn diagnose_git(path: &str) -> Result<crate::models::Diagnosis, String> {
     let mut diag = crate::models::Diagnosis::default();
-
-    // .git 目录体积
-    let git_dir = std::path::PathBuf::from(path).join(".git");
-    diag.size_mb = (dir_size_bytes(&git_dir) as f64) / 1024.0 / 1024.0;
 
     // HEAD 最近提交时间
     let last = git(path, &["log", "-1", "--format=%ad", "--date=format:%Y-%m-%d %H:%M"], TIMEOUT_FAST).await?;

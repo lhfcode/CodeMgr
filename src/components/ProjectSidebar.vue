@@ -137,12 +137,16 @@ function onMenuSelect(key: string) {
       api.openIn(p.path, key).catch((e) => window.$message?.error(String(e)));
       break;
     case "copyPath":
-      navigator.clipboard.writeText(p.path);
-      window.$message?.success("路径已复制");
+      navigator.clipboard
+        .writeText(p.path)
+        .then(() => window.$message?.success("路径已复制"))
+        .catch((e) => window.$message?.error(String(e)));
       break;
     case "copyName":
-      navigator.clipboard.writeText(p.alias || p.name);
-      window.$message?.success("名称已复制");
+      navigator.clipboard
+        .writeText(p.alias || p.name)
+        .then(() => window.$message?.success("名称已复制"))
+        .catch((e) => window.$message?.error(String(e)));
       break;
     case "alias":
       aliasEditPath.value = p.path;

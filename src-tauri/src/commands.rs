@@ -16,6 +16,24 @@ type SettingsMutex = Mutex<Settings>;
 static STATUS_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
+/// 数据文件（时间戳/日志）读改写的互斥锁
+static DATA_IO_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+/// 校验 path 已登记在项目列表（Windows 路径大小写不敏感比较）
+fn ensure_known_project(store: &Store, path: &str) -> Result<(), String> {
+    let norm = path.replace('/', "\\").to_lowercase();
+    if store
+        .load_projects()
+        .iter()
+        .any(|p| p.path.replace('/', "\\").to_lowercase() == norm)
+    {
+        Ok(())
+    } else {
+        Err(format!("路径不在项目列表中: {}", path))
+    }
+}
+
 // ---------- 存取 ----------
 
 #[tauri::command]
@@ -43,16 +61,23 @@ pub fn save_settings(
     store.save_settings(&new_settings)
 }
 
-/// 检测路径的 VCS 类型；目录本身不是仓库时向上最多 4 层定位仓库根
+/// 检测路径的 VCS 类型；目录本身不是仓库时向上最多 4 层定位仓库根，
+/// 返回根路径供调用方登记（拖拽子目录/文件时避免登记错误路径）
 #[tauri::command]
-pub fn detect_vcs(path: String) -> Option<String> {
+pub fn detect_vcs(path: String) -> Option<crate::models::DetectedVcs> {
     let mut dir = std::path::PathBuf::from(&path);
     for _ in 0..4 {
         if dir.join(".git").exists() {
-            return Some("git".into());
+            return Some(crate::models::DetectedVcs {
+                vcs: "git".into(),
+                root: dir.to_string_lossy().replace('/', "\\").to_owned(),
+            });
         }
         if dir.join(".svn").exists() {
-            return Some("svn".into());
+            return Some(crate::models::DetectedVcs {
+                vcs: "svn".into(),
+                root: dir.to_string_lossy().replace('/', "\\").to_owned(),
+            });
         }
         if !dir.pop() {
             break;
@@ -75,10 +100,12 @@ pub async fn scan_repositories(
 
 #[tauri::command]
 pub async fn get_status(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<RepoStatus, String> {
+    ensure_known_project(&store, &path)?;
     let _permit = STATUS_SEM.acquire().await.unwrap();
     let mut st = if vcs == "git" {
         git::status(&path).await
@@ -110,6 +137,7 @@ fn last_fetched_time(path: &str, vcs: &str) -> Option<i64> {
 
 /// 记录一次成功拉取的时间戳
 fn record_update_time(path: &str) {
+    let _guard = DATA_IO_LOCK.lock().unwrap();
     let f = crate::paths::data_root().join("last-update.json");
     let mut map: HashMap<String, i64> = std::fs::read_to_string(&f)
         .ok()
@@ -127,7 +155,10 @@ fn record_update_time(path: &str) {
 
 /// pull / svn update 前的冲突预判（git merge-tree 干跑）
 #[tauri::command]
-pub async fn predict_pull_conflicts(path: String, vcs: String) -> Result<Vec<String>, String> {
+pub async fn predict_pull_conflicts(
+    store: State<'_, Store>,
+    path: String, vcs: String) -> Result<Vec<String>, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         // Some(空列表) = 可安全更新；Some(files) = 预计冲突；None = 无法预判
         match git::predict_pull_conflicts(&path).await? {
@@ -142,11 +173,13 @@ pub async fn predict_pull_conflicts(path: String, vcs: String) -> Result<Vec<Str
 /// 一键自动解决安全冲突（one-side-change / whitespace-only + 工程文件保护）
 #[tauri::command]
 pub async fn auto_resolve_conflicts(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     files: Vec<String>,
     settings: State<'_, SettingsMutex>,
 ) -> Result<Vec<AutoResolveFileResult>, String> {
+    ensure_known_project(&store, &path)?;
     let exe = svn_exe(&settings);
     let mut results = Vec::new();
     for file in &files {
@@ -182,6 +215,7 @@ pub async fn auto_resolve_conflicts(
 /// manual 冲突（二进制 / 删除 / 一侧删一侧改）按侧快速解决
 #[tauri::command]
 pub async fn resolve_manual_side(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     file: String,
@@ -189,6 +223,7 @@ pub async fn resolve_manual_side(
     kind: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<String, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         git::resolve_manual_side(&path, &file, &side, &kind).await
     } else {
@@ -201,11 +236,13 @@ pub async fn resolve_manual_side(
 /// 撤销冲突解决：重建未合并状态
 #[tauri::command]
 pub async fn unresolve_conflict(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     file: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<String, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         git::unresolve(&path, &file).await
     } else {
@@ -220,14 +257,33 @@ pub async fn unresolve_conflict(
 
 /// 仓库诊断
 #[tauri::command]
-pub async fn diagnose(path: String, vcs: String, settings: State<'_, SettingsMutex>) -> Result<Diagnosis, String> {
+pub async fn diagnose(
+    store: State<'_, Store>,
+    path: String, vcs: String, settings: State<'_, SettingsMutex>) -> Result<Diagnosis, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
-        git::diagnose_git(&path).await
+        // .git 体积计算是同步递归 IO，放 blocking 线程
+        let p2 = path.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            git::dir_size_bytes(&std::path::PathBuf::from(&p2).join(".git"))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut diag = git::diagnose_git(&path).await?;
+        diag.size_mb = size as f64 / 1024.0 / 1024.0;
+        Ok(diag)
     } else {
         let exe = svn_exe(&settings);
-        let mut diag = Diagnosis::default();
-        let svn_dir = std::path::PathBuf::from(&path).join(".svn");
-        diag.size_mb = git::dir_size_bytes(&svn_dir) as f64 / 1024.0 / 1024.0;
+        let p2 = path.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            git::dir_size_bytes(&std::path::PathBuf::from(&p2).join(".svn"))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut diag = Diagnosis {
+            size_mb: size as f64 / 1024.0 / 1024.0,
+            ..Default::default()
+        };
         if let Ok(out) = svn::run_svn(
             &exe,
             &["info", "--show-item", "last-changed-date"],
@@ -244,7 +300,10 @@ pub async fn diagnose(path: String, vcs: String, settings: State<'_, SettingsMut
 
 /// 撤销最近一次 git 提交
 #[tauri::command]
-pub async fn undo_last_commit(path: String, vcs: String) -> Result<String, String> {
+pub async fn undo_last_commit(
+    store: State<'_, Store>,
+    path: String, vcs: String) -> Result<String, String> {
+    ensure_known_project(&store, &path)?;
     if vcs != "git" {
         return Err("svn 提交不可撤销".into());
     }
@@ -254,6 +313,7 @@ pub async fn undo_last_commit(path: String, vcs: String) -> Result<String, Strin
 /// 追加自动更新日志（保留最近 100 条）
 #[tauri::command]
 pub fn append_auto_log(entry: UpdateLogEntry) {
+    let _guard = DATA_IO_LOCK.lock().unwrap();
     let f = crate::paths::data_root().join("auto-update-log.json");
     let mut list: Vec<UpdateLogEntry> = std::fs::read_to_string(&f)
         .ok()
@@ -277,12 +337,14 @@ pub fn get_auto_log() -> Vec<UpdateLogEntry> {
 
 #[tauri::command]
 pub async fn get_diff(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     file: String,
     untracked: bool,
     settings: State<'_, SettingsMutex>,
 ) -> Result<DiffResult, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         git::diff(&path, &file, untracked).await
     } else {
@@ -293,11 +355,13 @@ pub async fn get_diff(
 
 #[tauri::command]
 pub async fn get_log(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     limit: u32,
     settings: State<'_, SettingsMutex>,
 ) -> Result<Vec<LogEntry>, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         git::log(&path, limit).await
     } else {
@@ -307,7 +371,10 @@ pub async fn get_log(
 }
 
 #[tauri::command]
-pub async fn get_conflict(path: String, file: String) -> Result<ConflictFile, String> {
+pub async fn get_conflict(
+    store: State<'_, Store>,
+    path: String, file: String) -> Result<ConflictFile, String> {
+    ensure_known_project(&store, &path)?;
     tokio::task::spawn_blocking(move || vcs::read_conflict_file(&path, &file))
         .await
         .map_err(|e| e.to_string())?
@@ -315,10 +382,12 @@ pub async fn get_conflict(path: String, file: String) -> Result<ConflictFile, St
 
 #[tauri::command]
 pub async fn resolve_blocks(
+    store: State<'_, Store>,
     path: String,
     file: String,
     resolutions: Vec<BlockChoice>,
 ) -> Result<(), String> {
+    ensure_known_project(&store, &path)?;
     tokio::task::spawn_blocking(move || {
         let mut p = std::path::PathBuf::from(&path);
         p.push(&file);
@@ -363,12 +432,14 @@ pub async fn unstage_files(
 
 #[tauri::command]
 pub async fn commit(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     message: String,
     files: Vec<String>,
     settings: State<'_, SettingsMutex>,
 ) -> Result<OpResult, String> {
+    ensure_known_project(&store, &path)?;
     if message.trim().is_empty() {
         return Err("提交信息不能为空".into());
     }
@@ -382,15 +453,25 @@ pub async fn commit(
         })
     } else {
         let exe = svn_exe(&settings);
-        // 未版本控制的文件先 add
-        let mut untracked: Vec<String> = Vec::new();
-        for f in &files {
-            if std::path::PathBuf::from(&path).join(f.as_str()).exists()
-                && is_unversioned(&path, f, &exe).await
-            {
-                untracked.push(f.clone());
-            }
-        }
+        // 一次 svn status 拿全量未版本控制集合，避免逐文件 N+1 子进程调用
+        let unversioned: std::collections::HashSet<String> =
+            match svn::run_svn(&exe, &["status"], &path, 30).await {
+                Ok(out) if out.success() => out
+                    .stdout
+                    .lines()
+                    .filter(|l| l.starts_with('?'))
+                    .filter_map(|l| l.get(8..).map(|s| s.trim().to_string()))
+                    .collect(),
+                _ => std::collections::HashSet::new(),
+            };
+        let untracked: Vec<String> = files
+            .iter()
+            .filter(|f| {
+                std::path::PathBuf::from(&path).join(f.as_str()).exists()
+                    && unversioned.contains(*f)
+            })
+            .cloned()
+            .collect();
         if !untracked.is_empty() {
             svn::add(&path, &untracked, &exe).await?;
         }
@@ -398,18 +479,11 @@ pub async fn commit(
     }
 }
 
-/// 判断文件是否未被 svn 版本控制（依赖 `svn status` 单文件调用开销过大，改为检查 status 输出）
-async fn is_unversioned(path: &str, file: &str, exe: &str) -> bool {
-    if let Ok(out) = svn::run_svn(exe, &["status", "--depth", "empty", file], path, 20).await {
-        if out.success() {
-            return out.stdout.starts_with('?');
-        }
-    }
-    false
-}
-
 #[tauri::command]
-pub async fn push(path: String, vcs: String) -> Result<OpResult, String> {
+pub async fn push(
+    store: State<'_, Store>,
+    path: String, vcs: String) -> Result<OpResult, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         let output = git::push(&path).await?;
         Ok(OpResult {
@@ -424,10 +498,12 @@ pub async fn push(path: String, vcs: String) -> Result<OpResult, String> {
 
 #[tauri::command]
 pub async fn pull(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<OpResult, String> {
+    ensure_known_project(&store, &path)?;
     let r = if vcs == "git" {
         git::pull(&path).await
     } else {
@@ -444,20 +520,24 @@ pub async fn pull(
 
 #[tauri::command]
 pub async fn check_remote_svn(
+    store: State<'_, Store>,
     path: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<OpResult, String> {
+    ensure_known_project(&store, &path)?;
     let exe = svn_exe(&settings);
     svn::check_remote(&path, &exe).await
 }
 
 #[tauri::command]
 pub async fn mark_resolved(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     files: Vec<String>,
     settings: State<'_, SettingsMutex>,
 ) -> Result<String, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         git::mark_resolved(&path, &files).await
     } else {
@@ -469,8 +549,10 @@ pub async fn mark_resolved(
 // ---------- 快捷打开 / 工具探测 ----------
 
 #[tauri::command]
-pub async fn open_in(path: String, target: String, settings: State<'_, SettingsMutex>) -> Result<(), String> {
-    let path = path.clone();
+pub async fn open_in(
+    store: State<'_, Store>,
+    path: String, target: String, settings: State<'_, SettingsMutex>) -> Result<(), String> {
+    ensure_known_project(&store, &path)?;
     match target.as_str() {
         "explorer" => proc::spawn_detached("explorer.exe", &[&path], None),
         "vscode" => {
@@ -518,10 +600,12 @@ pub fn detect_tools() -> ToolsInfo {
 /// 读取仓库远程地址（规范化后）
 #[tauri::command]
 pub async fn get_remote_url(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<String, String> {
+    ensure_known_project(&store, &path)?;
     if vcs == "git" {
         let raw = git::remote_url(&path).await?;
         Ok(git::normalize_remote_url(&raw))
@@ -545,10 +629,12 @@ pub fn get_data_info() -> DataInfo {
 /// 在系统浏览器中打开仓库远程页面
 #[tauri::command]
 pub async fn open_repo_home(
+    store: State<'_, Store>,
     path: String,
     vcs: String,
     settings: State<'_, SettingsMutex>,
 ) -> Result<(), String> {
+    ensure_known_project(&store, &path)?;
     let url = if vcs == "git" {
         let raw = git::remote_url(&path).await?;
         let url = git::normalize_remote_url(&raw);

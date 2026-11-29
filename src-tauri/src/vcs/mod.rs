@@ -125,10 +125,11 @@ pub fn resolve_blocks_in_file_with_path(
         return Err("没有任何冲突块被解决".into());
     }
 
-    // 保持与原文件相同的换行结尾
-    let mut output = out_lines.join("\n");
+    // 保持原文件行尾风格（CRLF 文件不能被改写成 LF，否则 diff 全文件污染）
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut output = out_lines.join(eol);
     if content.ends_with('\n') {
-        output.push('\n');
+        output.push_str(eol);
     }
     std::fs::write(file_path, output).map_err(|e| format!("写入文件失败: {}", e))
 }
