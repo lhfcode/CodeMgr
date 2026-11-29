@@ -16,6 +16,7 @@ import {
 import { api, type Project } from "../api";
 import { useProjectStore } from "../stores/projects";
 import { useSettingsStore } from "../stores/settings";
+import { checkNewVersion } from "../version";
 import ProjectSidebar from "./ProjectSidebar.vue";
 import StatusBadge from "./StatusBadge.vue";
 import ScanDialog from "./ScanDialog.vue";
@@ -47,7 +48,19 @@ onMounted(async () => {
   await Promise.all([projectStore.load(), settingsStore.load()]);
   await projectStore.refreshAll();
   setupAutoRefresh();
+  setupUpdateCheck();
 });
+
+/** 启动后 5 秒静默检查一次更新（可在设置中关闭） */
+function setupUpdateCheck() {
+  if (!settingsStore.settings.auto_check_update) return;
+  setTimeout(async () => {
+    const r = await checkNewVersion();
+    if (r?.hasUpdate) {
+      message.info(`发现新版本 v${r.latest}，可在「设置」中前往下载`);
+    }
+  }, 5000);
+}
 
 function setupAutoRefresh() {
   if (autoTimer) {

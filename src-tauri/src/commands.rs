@@ -327,6 +327,24 @@ pub async fn get_remote_url(
     }
 }
 
+/// 数据目录信息（供设置页展示）
+#[derive(serde::Serialize)]
+pub struct DataInfo {
+    pub path: String,
+    /// "portable" | "default"
+    pub mode: String,
+}
+
+#[tauri::command]
+pub fn get_data_info() -> DataInfo {
+    DataInfo {
+        path: crate::paths::data_root()
+            .to_string_lossy()
+            .into_owned(),
+        mode: crate::paths::data_path_mode().into(),
+    }
+}
+
 /// 在系统浏览器中打开仓库远程页面
 #[tauri::command]
 pub async fn open_repo_home(

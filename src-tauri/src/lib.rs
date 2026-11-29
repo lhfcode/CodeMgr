@@ -1,5 +1,6 @@
 mod commands;
 mod models;
+mod paths;
 mod proc;
 mod scan;
 mod store;
@@ -22,10 +23,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let dir = app
-                .path()
-                .app_data_dir()
-                .expect("无法获取应用数据目录");
+            // 数据目录：便携版跟随 exe（exe\data），标准版在 %APPDATA%
+            let dir = paths::data_root();
             std::fs::create_dir_all(&dir).ok();
             let settings: Settings = Store::new(dir.clone()).load_settings();
             app.manage(Store::new(dir));
@@ -106,6 +105,7 @@ pub fn run() {
             commands::detect_tools,
             commands::open_repo_home,
             commands::get_remote_url,
+            commands::get_data_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

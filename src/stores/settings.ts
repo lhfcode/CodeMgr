@@ -7,6 +7,7 @@ const DEFAULTS: AppSettings = {
   vscode_path: null,
   scan_depth: 3,
   auto_refresh_secs: 0,
+  auto_check_update: true,
 };
 
 export const useSettingsStore = defineStore("settings", () => {

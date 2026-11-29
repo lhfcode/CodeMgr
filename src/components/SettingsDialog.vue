@@ -1,10 +1,11 @@
 <script setup lang="ts">
 /**
- * 设置对话框：工具路径、扫描深度、自动刷新
+ * 设置对话框：工具路径、扫描深度、自动刷新、关于与更新
  */
-import { reactive, ref, watch } from "vue";
+import { onMounted, reactive, ref, watch } from "vue";
 import { api, type AppSettings } from "../api";
 import { useSettingsStore } from "../stores/settings";
+import { checkNewVersion } from "../version";
 
 const settingsStore = useSettingsStore();
 const show = defineModel<boolean>("show", { default: false });
@@ -14,8 +15,30 @@ const form = reactive<AppSettings>({
   vscode_path: null,
   scan_depth: 3,
   auto_refresh_secs: 0,
+  auto_check_update: true,
 });
 const saving = ref(false);
+
+// 关于与更新
+const appVersion = ref("");
+const dataPath = ref("");
+const dataMode = ref<"portable" | "default">("default");
+const checking = ref(false);
+const updateResult = ref<{ hasUpdate: boolean; latest: string; url: string } | null>(
+  null,
+);
+
+onMounted(async () => {
+  const { getVersion } = await import("@tauri-apps/api/app");
+  appVersion.value = await getVersion();
+  try {
+    const info = await api.getDataInfo();
+    dataPath.value = info.path;
+    dataMode.value = info.mode;
+  } catch {
+    // 忽略
+  }
+});
 
 watch(show, (v) => {
   if (v) Object.assign(form, JSON.parse(JSON.stringify(settingsStore.settings)));
@@ -44,6 +67,31 @@ function detect() {
     })
     .catch((e) => window.$message?.error(String(e)));
 }
+
+async function checkUpdate() {
+  checking.value = true;
+  try {
+    const r = await checkNewVersion();
+    if (!r) {
+      window.$message?.error("检查更新失败，请检查网络");
+      return;
+    }
+    updateResult.value = r;
+    if (r.hasUpdate) {
+      window.$message?.success(`发现新版本 v${r.latest}`);
+    } else {
+      window.$message?.info(`当前已是最新版本 v${r.current}`);
+    }
+  } finally {
+    checking.value = false;
+  }
+}
+
+function openDownload() {
+  if (updateResult.value) {
+    window.open(updateResult.value.url);
+  }
+}
 </script>
 
 <template>
@@ -66,7 +114,7 @@ function detect() {
         <n-form-item label="VS Code 路径">
           <n-input
             v-model:value="form.vscode_path"
-            placeholder="留空则自动探测，例如 D:\r\MicrosoftVSCode\Code.exe"
+            placeholder="留空则自动探测，安装版通常在 AppData 或 Program Files 下"
             clearable
           />
         </n-form-item>
@@ -84,7 +132,46 @@ function detect() {
             ]"
           />
         </n-form-item>
+        <n-form-item label="自动检查更新">
+          <n-checkbox v-model:checked="form.auto_check_update">
+            启动时自动检查新版本
+          </n-checkbox>
+        </n-form-item>
       </n-form>
+
+      <n-divider style="margin: 8px 0 14px" />
+      <div class="about-section">
+        <div class="about-row">
+          <span class="about-label">当前版本</span>
+          <span>v{{ appVersion || "—" }}</span>
+        </div>
+        <div class="about-row">
+          <span class="about-label">数据目录</span>
+          <n-space size="small" align="center" :wrap="false">
+            <n-tag size="small" round :bordered="false" :type="dataMode === 'portable' ? 'warning' : 'default'">
+              {{ dataMode === "portable" ? "便携模式" : "标准模式" }}
+            </n-tag>
+            <span class="data-path">{{ dataPath || "—" }}</span>
+          </n-space>
+        </div>
+        <div class="about-row">
+          <span class="about-label">检查更新</span>
+          <n-space size="small" align="center" :wrap="false">
+            <n-button size="small" :loading="checking" @click="checkUpdate">
+              检查更新
+            </n-button>
+            <n-button
+              v-if="updateResult?.hasUpdate"
+              size="small"
+              type="primary"
+              @click="openDownload"
+            >
+              前往下载 v{{ updateResult.latest }}
+            </n-button>
+          </n-space>
+        </div>
+      </div>
+
       <template #footer>
         <n-space justify="space-between">
           <n-button @click="detect">自动探测工具路径</n-button>
@@ -99,3 +186,30 @@ function detect() {
     </n-card>
   </n-modal>
 </template>
+
+<style scoped>
+.about-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.about-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.about-label {
+  width: 110px;
+  flex: none;
+  text-align: right;
+  color: #888;
+}
+.data-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+  color: #666;
+}
+</style>

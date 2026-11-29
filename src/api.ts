@@ -63,6 +63,7 @@ export interface AppSettings {
   vscode_path: string | null;
   scan_depth: number;
   auto_refresh_secs: number;
+  auto_check_update: boolean;
 }
 
 export interface OpResult {
@@ -80,6 +81,11 @@ export interface ScanHit {
 export interface ToolsInfo {
   svn_path: string | null;
   vscode_path: string | null;
+}
+
+export interface DataInfo {
+  path: string;
+  mode: "portable" | "default";
 }
 
 // ---------- 包装调用 ----------
@@ -125,4 +131,5 @@ export const api = {
   getRemoteUrl: (path: string, vcs: string) =>
     invoke<string>("get_remote_url", { path, vcs }),
   detectTools: () => invoke<ToolsInfo>("detect_tools"),
+  getDataInfo: () => invoke<DataInfo>("get_data_info"),
 };

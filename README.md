@@ -31,12 +31,22 @@ cargo test --lib                 # 纯函数测试（冲突解析、URL 规范�
 cargo test --lib -- --ignored    # 集成测试，依赖本机测试仓库（见 src/tests.rs 头部说明）
 ```
 
-## 配置
+## 配置与数据存储
 
-数据与设置存于 `%APPDATA%\com.lhfly.codemgr\`（`projects.json` / `settings.json`）。
+- **标准版**（NSIS 安装包）：数据存于 `%APPDATA%\com.lhfly.codemgr\`（`projects.json` / `settings.json`）
+- **便携版**（zip，解压即用）：exe 同目录带 `portable` 标志文件，数据保存在 `exe目录\data\`，随程序移动，不写入系统目录；删除 `portable` 文件即切回标准模式
+- 设置页可查看当前数据目录与模式
+- 检查更新：设置页可手动检查新版本（对比 GitHub Releases），也可开启启动时自动检查
 
 - `svn.exe` 不在 PATH 时，可在设置页手动指定（TortoiseSVN 安装含命令行组件的默认路径为 `C:\Program Files\TortoiseSVN\bin\svn.exe`）
 - VS Code 路径同理，留空则自动探测
+
+## 打包发布
+
+```bash
+pnpm tauri build                        # 标准版 NSIS 安装包
+powershell -File scripts/build-portable.ps1   # 便携版 zip（依赖上一步的 release exe）
+```
 
 ## 结构
 

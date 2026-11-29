@@ -91,6 +91,13 @@ pub struct Settings {
     pub scan_depth: u32,
     /// 自动刷新间隔秒数，0 表示关闭
     pub auto_refresh_secs: u32,
+    /// 启动时自动检查更新
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -100,6 +107,7 @@ impl Default for Settings {
             vscode_path: None,
             scan_depth: 3,
             auto_refresh_secs: 0,
+            auto_check_update: true,
         }
     }
 }
