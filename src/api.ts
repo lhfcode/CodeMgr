@@ -180,6 +180,7 @@ export const api = {
     invoke<void>("open_in", { path, target }),
   openRepoHome: (path: string, vcs: string) =>
     invoke<void>("open_repo_home", { path, vcs }),
+  openExternal: (url: string) => invoke<void>("open_external", { url }),
   getRemoteUrl: (path: string, vcs: string) =>
     invoke<string>("get_remote_url", { path, vcs }),
   detectTools: () => invoke<ToolsInfo>("detect_tools"),

@@ -107,6 +107,7 @@ pub fn run() {
             commands::open_repo_home,
             commands::get_remote_url,
             commands::get_data_info,
+            commands::open_external,
             commands::predict_pull_conflicts,
             commands::auto_resolve_conflicts,
             commands::resolve_manual_side,

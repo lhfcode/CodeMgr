@@ -4,7 +4,6 @@
  */
 import { onMounted, reactive, ref, watch } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type AppSettings, type UpdateLogEntry } from "../api";
 import { useSettingsStore } from "../stores/settings";
 import { checkNewVersion } from "../version";
@@ -100,10 +99,10 @@ async function checkUpdate() {
 
 function openDownload() {
   if (updateResult.value) {
-    // Tauri WebView 内 window.open 不可靠，用 opener 插件交给系统浏览器
-    openUrl(updateResult.value.url).catch((e) =>
-      window.$message?.error(String(e)),
-    );
+    // 用自建命令（与「浏览器」按钮同路径），opener 插件实测无反应
+    api
+      .openExternal(updateResult.value.url)
+      .catch((e) => window.$message?.error(String(e)));
   }
 }
 </script>
@@ -197,7 +196,7 @@ function openDownload() {
               type="primary"
               @click="openDownload"
             >
-              前往下载 v{{ updateResult.latest }}
+              前往下载 {{ updateResult.latest }}
             </n-button>
           </n-space>
         </div>

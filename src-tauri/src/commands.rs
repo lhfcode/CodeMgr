@@ -628,6 +628,15 @@ pub async fn get_remote_url(
     }
 }
 
+/// 用系统默认浏览器打开任意 URL（供更新下载页等前端场景）
+#[tauri::command]
+pub fn open_external(url: String) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("不支持的 URL 协议: {}", url));
+    }
+    proc::spawn_detached("cmd.exe", &["/C", "start", "", &url], None)
+}
+
 /// 数据目录信息（供设置页展示）
 #[tauri::command]
 pub fn get_data_info() -> DataInfo {

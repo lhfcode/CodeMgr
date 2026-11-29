@@ -1,6 +1,6 @@
 [package]
 name = "codemgr"
-version = "0.2.1"
+version = "0.2.2"
 description = "CodeMgr - code project management tool"
 authors = ["lhfly"]
 edition = "2021"
