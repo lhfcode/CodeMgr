@@ -381,14 +381,6 @@ function paletteOpenProject(p: Project) {
                 <template #icon><n-icon :component="GlobeOutline" /></template>
                 浏览器
               </n-button>
-              <n-button
-                size="small"
-                title="在浏览器中打开仓库页面"
-                @click="api.openRepoHome(project.path, project.vcs).catch((e) => message.error(String(e)))"
-              >
-                <template #icon><n-icon :component="GlobeOutline" /></template>
-                浏览器
-              </n-button>
             </n-space>
           </div>
         </div>
