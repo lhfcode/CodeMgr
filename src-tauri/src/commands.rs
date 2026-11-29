@@ -183,9 +183,22 @@ pub async fn auto_resolve_conflicts(
     let exe = svn_exe(&settings);
     let mut results = Vec::new();
     for file in &files {
-        let working = tokio::fs::read_to_string(std::path::PathBuf::from(&path).join(file))
+        let working = match tokio::fs::read_to_string(std::path::PathBuf::from(&path).join(file))
             .await
-            .unwrap_or_default();
+        {
+            Ok(s) => s,
+            Err(e) => {
+                results.push(AutoResolveFileResult {
+                    file: file.clone(),
+                    total_blocks: 0,
+                    resolved_blocks: 0,
+                    skipped: true,
+                    skip_reason: format!("读取文件失败: {}", e),
+                    decisions: Vec::new(),
+                });
+                continue;
+            }
+        };
         let base = if vcs == "git" {
             git::stage_content(&path, file, 0).await.ok()
         } else {

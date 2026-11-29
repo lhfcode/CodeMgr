@@ -307,12 +307,15 @@ fn join(base: &str, rel: &str) -> String {
 
 /// 读取 svn 冲突文件的 base 内容（.r<oldRev> 辅助文件，取 revision 较小者）
 pub fn conflict_base_content(path: &str, file: &str) -> Option<String> {
-    let dir = std::path::PathBuf::from(path);
+    // file 可能含子目录：辅助文件与工作文件同目录，按 basename 匹配
+    let full = std::path::PathBuf::from(path).join(file);
+    let dir = full.parent()?.to_path_buf();
+    let base_name = full.file_name()?.to_string_lossy().into_owned();
     let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
     let read_dir = std::fs::read_dir(&dir).ok()?;
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(stripped) = name.strip_prefix(&format!("{}.", file)) {
+        if let Some(stripped) = name.strip_prefix(&format!("{}.", base_name)) {
             if let Some(num) = stripped.strip_prefix(".r") {
                 if let Ok(rev) = num.parse::<u32>() {
                     revs.push((rev, entry.path()));
@@ -327,12 +330,21 @@ pub fn conflict_base_content(path: &str, file: &str) -> Option<String> {
 
 /// manual 冲突按侧解决：ours = .mine 工作区内容；theirs = 较大 revision 的 .r 文件
 pub fn resolve_manual_copy(path: &str, file: &str, side: &str) -> Result<(), String> {
-    let dir = std::path::PathBuf::from(path);
+    let full = std::path::PathBuf::from(path).join(file);
+    let dir = full
+        .parent()
+        .ok_or_else(|| "无效的文件路径".to_string())?
+        .to_path_buf();
+    let base_name = full
+        .file_name()
+        .ok_or_else(|| "无效的文件路径".to_string())?
+        .to_string_lossy()
+        .into_owned();
     let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(&dir) {
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stripped) = name.strip_prefix(&format!("{}.", file)) {
+            if let Some(stripped) = name.strip_prefix(&format!("{}.", base_name)) {
                 if let Some(num) = stripped.strip_prefix(".r") {
                     if let Ok(rev) = num.parse::<u32>() {
                         revs.push((rev, entry.path()));

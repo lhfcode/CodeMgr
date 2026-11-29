@@ -54,7 +54,7 @@ fn write_json<T: serde::Serialize + ?Sized>(path: &std::path::Path, value: &T) -
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     // 原子写：先写临时文件再 rename，避免进程崩溃损坏数据文件
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
