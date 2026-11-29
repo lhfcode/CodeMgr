@@ -311,6 +311,22 @@ pub fn detect_tools() -> ToolsInfo {
     }
 }
 
+/// 读取仓库远程地址（规范化后）
+#[tauri::command]
+pub async fn get_remote_url(
+    path: String,
+    vcs: String,
+    settings: State<'_, SettingsMutex>,
+) -> Result<String, String> {
+    if vcs == "git" {
+        let raw = git::remote_url(&path).await?;
+        Ok(git::normalize_remote_url(&raw))
+    } else {
+        let exe = svn_exe(&settings);
+        svn::repo_url(&path, &exe).await
+    }
+}
+
 /// 在系统浏览器中打开仓库远程页面
 #[tauri::command]
 pub async fn open_repo_home(

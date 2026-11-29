@@ -105,6 +105,7 @@ pub fn run() {
             commands::open_in,
             commands::detect_tools,
             commands::open_repo_home,
+            commands::get_remote_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -83,6 +83,25 @@ const project = computed(() => projectStore.selectedProject);
 const status = computed(() =>
   project.value ? projectStore.statuses[project.value.path] : null,
 );
+const remoteUrl = computed(() =>
+  project.value ? projectStore.remoteUrls[project.value.path] || "" : "",
+);
+
+function openRemote() {
+  const p = project.value;
+  if (!p) return;
+  api
+    .openRepoHome(p.path, p.vcs)
+    .catch((e) => message.error(String(e)));
+}
+
+function openDir() {
+  const p = project.value;
+  if (!p) return;
+  api
+    .openIn(p.path, "explorer")
+    .catch((e) => message.error(String(e)));
+}
 
 async function pullCurrent() {
   const p = project.value;
@@ -162,7 +181,23 @@ function gotoConflict() {
               {{ project.vcs === "git" ? "Git" : "SVN" }}
             </n-tag>
           </div>
-          <div class="proj-path" :title="project.path">{{ project.path }}</div>
+          <div
+            class="proj-path"
+            title="点击在资源管理器中打开"
+            @click="openDir"
+          >
+            <n-icon :component="FolderOpenOutline" size="12" />
+            <span class="proj-path-text">{{ project.path }}</span>
+          </div>
+          <div
+            v-if="remoteUrl"
+            class="proj-remote"
+            :title="'点击在浏览器打开：' + remoteUrl"
+            @click="openRemote"
+          >
+            <n-icon :component="GlobeOutline" size="12" />
+            <span class="proj-remote-text">{{ remoteUrl }}</span>
+          </div>
           <div class="proj-actions">
             <n-space size="small">
               <n-button size="small" :loading="refreshing" @click="refreshAll">
@@ -270,9 +305,39 @@ body,
   font-weight: 700;
 }
 .proj-path {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   color: #999;
   font-size: 12px;
   margin-top: 3px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+}
+.proj-path:hover {
+  color: #2080f0;
+}
+.proj-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proj-remote {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #999;
+  font-size: 12px;
+  margin-top: 2px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+}
+.proj-remote:hover {
+  color: #2080f0;
+}
+.proj-remote-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

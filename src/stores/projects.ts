@@ -5,6 +5,8 @@ import { api, type Project, type RepoStatus } from "../api";
 export const useProjectStore = defineStore("projects", () => {
   const projects = ref<Project[]>([]);
   const statuses = ref<Record<string, RepoStatus>>({});
+  /** 项目远程地址缓存（path -> url），懒加载 */
+  const remoteUrls = ref<Record<string, string>>({});
   const selectedPath = ref<string | null>(null);
   const search = ref("");
   const batchMode = ref(false);
@@ -51,6 +53,7 @@ export const useProjectStore = defineStore("projects", () => {
     projects.value.push(p);
     await persist();
     refreshStatus(p.path);
+    loadRemoteUrl(p.path);
     return true;
   }
 
@@ -93,17 +96,30 @@ export const useProjectStore = defineStore("projects", () => {
     await Promise.all(projects.value.map((p) => refreshStatus(p.path)));
   }
 
+  /** 懒加载并缓存项目的远程地址 */
+  async function loadRemoteUrl(path: string) {
+    const p = projects.value.find((x) => x.path === path);
+    if (!p || remoteUrls.value[path]) return;
+    try {
+      remoteUrls.value[path] = await api.getRemoteUrl(p.path, p.vcs);
+    } catch {
+      // 无远程地址等情况：不展示
+    }
+  }
+
   function select(path: string | null) {
     selectedPath.value = path;
     if (path && !batchMode.value) {
       // 确保所选项目状态新鲜
       refreshStatus(path);
+      loadRemoteUrl(path);
     }
   }
 
   return {
     projects,
     statuses,
+    remoteUrls,
     selectedPath,
     selectedProject,
     search,
