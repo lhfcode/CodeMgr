@@ -3,6 +3,7 @@
  * 设置对话框：工具路径、扫描深度、自动刷新、关于与更新
  */
 import { onMounted, reactive, ref, watch } from "vue";
+import { getVersion } from "@tauri-apps/api/app";
 import { api, type AppSettings, type UpdateLogEntry } from "../api";
 import { useSettingsStore } from "../stores/settings";
 import { checkNewVersion } from "../version";
@@ -38,7 +39,6 @@ const updateResult = ref<{ hasUpdate: boolean; latest: string; url: string } | n
 );
 
 onMounted(async () => {
-  const { getVersion } = await import("@tauri-apps/api/app");
   appVersion.value = await getVersion();
   try {
     const info = await api.getDataInfo();

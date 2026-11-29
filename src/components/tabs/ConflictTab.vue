@@ -31,6 +31,7 @@ const selectedChange = computed(() =>
 const resolvedFiles = ref<string[]>([]);
 /** 自动解决报告 */
 const autoReport = ref<AutoResolveFileResult[] | null>(null);
+const reportShow = ref(false);
 const autoRunning = ref(false);
 
 watch(
@@ -80,6 +81,7 @@ async function autoResolveAll() {
       textFiles,
     );
     autoReport.value = results;
+    reportShow.value = true;
     const ok = results.filter((r) => r.resolved_blocks > 0).length;
     const blocks = results.reduce((s, r) => s + r.resolved_blocks, 0);
     window.$message?.success(`自动解决了 ${ok} 个文件中的 ${blocks} 个冲突块`);
@@ -228,13 +230,13 @@ function openEditor() {
     </div>
 
     <!-- 自动解决报告 -->
-    <n-modal v-model:show="autoReport !== null" v-if="autoReport">
+    <n-modal v-if="autoReport" v-model:show="reportShow">
       <n-card
         title="自动解决报告"
         style="width: 720px"
         :bordered="false"
         closable
-        @close="autoReport = null"
+        @close="reportShow = false"
       >
         <div v-for="r in autoReport" :key="r.file" class="report-item">
           <div class="report-head">
@@ -257,7 +259,7 @@ function openEditor() {
         </div>
         <template #footer>
           <n-space justify="end">
-            <n-button type="primary" @click="autoReport = null">完成</n-button>
+            <n-button type="primary" @click="reportShow = false">完成</n-button>
           </n-space>
         </template>
       </n-card>
