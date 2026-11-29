@@ -19,6 +19,8 @@ const diffLoading = ref(false);
 
 const checked = ref<string[]>([]);
 const commitShow = ref(false);
+/** 提交成功后的可撤销横幅 */
+const undoBanner = ref(false);
 
 const status = computed(() => projectStore.statuses[props.project.path]);
 const changes = computed(() => status.value?.changes ?? []);
@@ -105,13 +107,32 @@ function onCommitDone(_ok: boolean) {
   checked.value = [];
   selectedFile.value = null;
   diff.value = null;
+  // git 提交可撤销
+  undoBanner.value = props.project.vcs === "git";
   projectStore.refreshStatus(props.project.path);
   emit("refreshed");
+}
+
+async function undoCommit() {
+  undoBanner.value = false;
+  try {
+    await api.undoLastCommit(props.project.path, props.project.vcs);
+    window.$message?.success("已撤销最近一次提交（改动保留在暂存区）");
+    projectStore.refreshStatus(props.project.path);
+    emit("refreshed");
+  } catch (e) {
+    window.$message?.error(String(e));
+  }
 }
 </script>
 
 <template>
   <div class="changes">
+    <div v-if="undoBanner" class="undo-banner">
+      <span>提交完成。</span>
+      <a @click="undoCommit">撤销</a>
+      <a style="color: #999" @click="undoBanner = false">关闭</a>
+    </div>
     <n-alert
       v-if="conflictFiles.length > 0"
       type="error"
@@ -209,6 +230,22 @@ function onCommitDone(_ok: boolean) {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+}
+.undo-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  background: #e6f7ff;
+  border: 1px solid #91d5ff;
+  font-size: 13px;
+}
+.undo-banner a {
+  color: #2080f0;
+  cursor: pointer;
+  text-decoration: underline;
 }
 .changes-layout {
   flex: 1;

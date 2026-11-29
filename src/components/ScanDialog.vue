@@ -65,6 +65,9 @@ async function addChecked() {
       path: h.path,
       vcs: h.vcs as "git" | "svn",
       group: group.value ?? "",
+      alias: "",
+      color: "",
+      auto_update: false,
     });
     if (ok) added++;
   }
@@ -91,6 +94,9 @@ async function addManual() {
       path: p,
       vcs: vcs as "git" | "svn",
       group: group.value ?? "",
+      alias: "",
+      color: "",
+      auto_update: false,
     });
     if (ok) {
       window.$message?.success(`已添加 ${name}`);

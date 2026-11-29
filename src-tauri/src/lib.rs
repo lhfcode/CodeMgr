@@ -1,4 +1,5 @@
 mod commands;
+mod conflict_engine;
 mod models;
 mod paths;
 mod proc;
@@ -106,6 +107,14 @@ pub fn run() {
             commands::open_repo_home,
             commands::get_remote_url,
             commands::get_data_info,
+            commands::predict_pull_conflicts,
+            commands::auto_resolve_conflicts,
+            commands::resolve_manual_side,
+            commands::unresolve_conflict,
+            commands::diagnose,
+            commands::undo_last_commit,
+            commands::append_auto_log,
+            commands::get_auto_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

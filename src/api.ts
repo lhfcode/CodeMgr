@@ -7,6 +7,9 @@ export interface Project {
   path: string;
   vcs: Vcs;
   group: string;
+  alias: string;
+  color: string;
+  auto_update: boolean;
 }
 
 export interface FileChange {
@@ -14,6 +17,10 @@ export interface FileChange {
   status: string;
   staged: boolean;
   conflict: boolean;
+  /** "" | text | binary | deleted | delete_modify */
+  conflict_kind: string;
+  /** 文本冲突块数（text 类型有效） */
+  conflict_blocks: number | null;
 }
 
 export interface RepoStatus {
@@ -25,6 +32,8 @@ export interface RepoStatus {
   conflict_count: number;
   clean: boolean;
   error?: string | null;
+  /** 上次拉取毫秒时间戳 */
+  last_fetched: number | null;
 }
 
 export interface LogEntry {
@@ -64,6 +73,7 @@ export interface AppSettings {
   scan_depth: number;
   auto_refresh_secs: number;
   auto_check_update: boolean;
+  auto_update_interval_mins: number;
 }
 
 export interface OpResult {
@@ -81,6 +91,43 @@ export interface ScanHit {
 export interface ToolsInfo {
   svn_path: string | null;
   vscode_path: string | null;
+}
+
+export interface BranchInfo {
+  name: string;
+  last_commit: string;
+}
+
+export interface Diagnosis {
+  size_mb: number;
+  last_commit_date: string | null;
+  inactive_branches: BranchInfo[];
+  duplicate_branches: string[];
+}
+
+export interface AutoResolveDecision {
+  start_line: number;
+  choice: string;
+  reason: string;
+}
+
+export interface AutoResolveFileResult {
+  file: string;
+  total_blocks: number;
+  resolved_blocks: number;
+  skipped: boolean;
+  skip_reason: string;
+  decisions: AutoResolveDecision[];
+}
+
+export interface UpdateLogEntry {
+  time: string;
+  kind: "manual" | "auto";
+  project: string;
+  path: string;
+  ok: boolean;
+  has_conflict: boolean;
+  summary: string;
 }
 
 export interface DataInfo {
@@ -132,4 +179,28 @@ export const api = {
     invoke<string>("get_remote_url", { path, vcs }),
   detectTools: () => invoke<ToolsInfo>("detect_tools"),
   getDataInfo: () => invoke<DataInfo>("get_data_info"),
+  predictPullConflicts: (path: string, vcs: string) =>
+    invoke<string[]>("predict_pull_conflicts", { path, vcs }),
+  autoResolveConflicts: (path: string, vcs: string, files: string[]) =>
+    invoke<AutoResolveFileResult[]>("auto_resolve_conflicts", {
+      path,
+      vcs,
+      files,
+    }),
+  resolveManualSide: (
+    path: string,
+    vcs: string,
+    file: string,
+    side: "ours" | "theirs",
+    kind: string,
+  ) => invoke<string>("resolve_manual_side", { path, vcs, file, side, kind }),
+  unresolveConflict: (path: string, vcs: string, file: string) =>
+    invoke<string>("unresolve_conflict", { path, vcs, file }),
+  diagnose: (path: string, vcs: string) =>
+    invoke<Diagnosis>("diagnose", { path, vcs }),
+  undoLastCommit: (path: string, vcs: string) =>
+    invoke<string>("undo_last_commit", { path, vcs }),
+  getAutoLog: () => invoke<UpdateLogEntry[]>("get_auto_log"),
+  appendAutoLog: (entry: UpdateLogEntry) =>
+    invoke<void>("append_auto_log", { entry }),
 };

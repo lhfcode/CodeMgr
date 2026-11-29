@@ -44,14 +44,22 @@ pub fn parse_conflict_blocks(content: &str) -> Vec<ConflictBlock> {
     blocks
 }
 
-/// 按用户选择重写文件，解决冲突块
+/// 按用户选择重写文件，解决冲突块（从磁盘读取）
 pub fn resolve_blocks_in_file(
     file_path: &str,
     choices: &[BlockChoice],
 ) -> Result<(), String> {
     let content = std::fs::read_to_string(file_path)
         .map_err(|e| format!("读取文件失败: {}", e))?;
+    resolve_blocks_in_file_with_path(file_path, choices, &content)
+}
 
+/// 按用户选择重写文件（使用调用方提供的内容，供自动求解引擎复用）
+pub fn resolve_blocks_in_file_with_path(
+    file_path: &str,
+    choices: &[BlockChoice],
+    content: &str,
+) -> Result<(), String> {
     let mut out_lines: Vec<String> = Vec::new();
     let mut mode: u8 = 0;
     let mut ours: Vec<String> = Vec::new();

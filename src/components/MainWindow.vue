@@ -5,6 +5,7 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   CodeSlashOutline,
   FolderOpenOutline,
@@ -22,6 +23,7 @@ import StatusBadge from "./StatusBadge.vue";
 import ScanDialog from "./ScanDialog.vue";
 import SettingsDialog from "./SettingsDialog.vue";
 import BatchUpdateDialog from "./BatchUpdateDialog.vue";
+import CommandPalette from "./CommandPalette.vue";
 import OverviewTab from "./tabs/OverviewTab.vue";
 import ChangesTab from "./tabs/ChangesTab.vue";
 import ConflictTab from "./tabs/ConflictTab.vue";
@@ -42,14 +44,130 @@ const batchTargets = ref<Project[]>([]);
 
 const refreshing = ref(false);
 const siderCollapsed = ref(false);
+const paletteShow = ref(false);
+const dragOver = ref(false);
 let autoTimer: number | null = null;
+let autoUpdateTimer: number | null = null;
+let unlistenDrag: (() => void) | null = null;
 
 onMounted(async () => {
   await Promise.all([projectStore.load(), settingsStore.load()]);
   await projectStore.refreshAll();
   setupAutoRefresh();
   setupUpdateCheck();
+  setupAutoPull();
+  setupDragDrop();
+  setupPaletteHotkey();
 });
+
+/** 拖拽文件夹批量添加仓库 */
+async function setupDragDrop() {
+  try {
+    unlistenDrag = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+      if (event.payload.type === "over") {
+        dragOver.value = true;
+      } else if (event.payload.type === "drop") {
+        dragOver.value = false;
+        void handleDropPaths(event.payload.paths);
+      } else {
+        dragOver.value = false;
+      }
+    });
+  } catch {
+    // 拖拽监听不可用时忽略
+  }
+}
+
+async function handleDropPaths(paths: string[]) {
+  let added = 0;
+  for (const p of paths) {
+    try {
+      const vcs = await api.detectVcs(p);
+      if (!vcs) continue;
+      const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+      const ok = await projectStore.addProject({
+        name,
+        path: p,
+        vcs: vcs as "git" | "svn",
+        group: "",
+        alias: "",
+        color: "",
+        auto_update: false,
+      });
+      if (ok) added++;
+    } catch {
+      // 单个失败不影响其余
+    }
+  }
+  if (added > 0) {
+    message.success(`已添加 ${added} 个项目`);
+  } else {
+    message.warning("拖入的内容中没有发现 git / svn 仓库");
+  }
+}
+
+/** 全局命令面板快捷键 Ctrl+P / Ctrl+K */
+function setupPaletteHotkey() {
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "k")) {
+      e.preventDefault();
+      paletteShow.value = true;
+    }
+  });
+}
+
+/** 定时自动拉取：仅对开启了「自动更新」的仓库执行 */
+function setupAutoPull() {
+  if (autoUpdateTimer) {
+    clearInterval(autoUpdateTimer);
+    autoUpdateTimer = null;
+  }
+  const mins = settingsStore.settings.auto_update_interval_mins;
+  if (mins > 0) {
+    autoUpdateTimer = window.setInterval(
+      () => void runAutoPull(),
+      mins * 60_000,
+    );
+  }
+}
+
+async function runAutoPull() {
+  const targets = projectStore.projects.filter((p) => p.auto_update);
+  if (targets.length === 0) return;
+  for (const p of targets) {
+    try {
+      const r = await api.pull(p.path, p.vcs);
+      api
+        .appendAutoLog({
+          time: new Date().toISOString(),
+          kind: "auto",
+          project: p.name,
+          path: p.path,
+          ok: r.ok,
+          has_conflict: r.has_conflict,
+          summary: r.output.slice(0, 200),
+        })
+        .catch(() => {});
+      if (r.has_conflict) {
+        message.warning(`${p.name} 自动拉取出现冲突，请手动处理`);
+      }
+    } catch (e) {
+      api
+        .appendAutoLog({
+          time: new Date().toISOString(),
+          kind: "auto",
+          project: p.name,
+          path: p.path,
+          ok: false,
+          has_conflict: false,
+          summary: String(e).slice(0, 200),
+        })
+        .catch(() => {});
+    }
+    projectStore.refreshStatus(p.path);
+  }
+  message.info(`定时自动拉取完成（${targets.length} 个仓库）`);
+}
 
 /** 启动后 5 秒静默检查一次更新（可在设置中关闭） */
 function setupUpdateCheck() {
@@ -81,9 +199,15 @@ watch(
   () => settingsStore.settings.auto_refresh_secs,
   () => setupAutoRefresh(),
 );
+watch(
+  () => settingsStore.settings.auto_update_interval_mins,
+  () => setupAutoPull(),
+);
 
 onUnmounted(() => {
   if (autoTimer) clearInterval(autoTimer);
+  if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+  if (unlistenDrag) unlistenDrag();
 });
 
 async function refreshAll() {
@@ -158,6 +282,12 @@ function onPullOne(p: Project) {
 function gotoConflict() {
   activeTab.value = "conflict";
 }
+
+/** 命令面板打开指定项目 */
+function paletteOpenProject(p: Project) {
+  projectStore.batchMode = false;
+  projectStore.select(p.path);
+}
 </script>
 
 <template>
@@ -178,6 +308,7 @@ function gotoConflict() {
         :collapsed="siderCollapsed"
         @open-add="addShow = true"
         @open-settings="settingsShow = true"
+        @open-palette="paletteShow = true"
         @batch-update="startBatchUpdate"
         @pull-project="onPullOne"
       />
@@ -250,6 +381,14 @@ function gotoConflict() {
                 <template #icon><n-icon :component="GlobeOutline" /></template>
                 浏览器
               </n-button>
+              <n-button
+                size="small"
+                title="在浏览器中打开仓库页面"
+                @click="api.openRepoHome(project.path, project.vcs).catch((e) => message.error(String(e)))"
+              >
+                <template #icon><n-icon :component="GlobeOutline" /></template>
+                浏览器
+              </n-button>
             </n-space>
           </div>
         </div>
@@ -288,9 +427,23 @@ function gotoConflict() {
     </n-layout-content>
   </n-layout>
 
+  <!-- 拖拽遮罩 -->
+  <div v-if="dragOver" class="drag-mask">
+    <div class="drag-hint">松开鼠标，批量添加仓库（自动向上定位仓库根）</div>
+  </div>
+
   <ScanDialog v-model:show="addShow" />
   <SettingsDialog v-model:show="settingsShow" />
   <BatchUpdateDialog v-model:show="batchShow" :projects="batchTargets" />
+  <CommandPalette
+    v-model:show="paletteShow"
+    @open-add="addShow = true"
+    @open-settings="settingsShow = true"
+    @batch-update="startBatchUpdate"
+    @refresh-all="refreshAll"
+    @pull-project="onPullOne"
+    @open-project="paletteOpenProject"
+  />
 </template>
 
 <style>
@@ -357,6 +510,31 @@ body,
 }
 .proj-actions {
   margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.palette-btn {
+  flex: none;
+}
+.drag-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: rgba(0, 120, 212, 0.15);
+  border: 3px dashed #2080f0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.drag-hint {
+  background: #fff;
+  padding: 24px 40px;
+  border-radius: 10px;
+  font-size: 16px;
+  font-weight: 600;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.2);
 }
 .empty-main {
   flex: 1;

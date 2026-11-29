@@ -148,6 +148,59 @@ mod tests {
         );
     }
 
+    // ---------- 冲突自动求解引擎 ----------
+
+    #[test]
+    fn test_auto_resolve_one_side_change() {
+        use crate::conflict_engine::auto_resolve_file;
+        // base 含 func 旧实现；ours 段（"old body"）在 base 中存在 → 本地未改 → 取传入
+        let base = "line1\nfunc:\nold body\nline4\n";
+        let working = "line1\n<<<<<<< HEAD\nold body\n=======\nnew body\n>>>>>>> remote\nline4\n";
+        let r = auto_resolve_file("a.txt", working, Some(base));
+        assert_eq!(r.total_blocks, 1);
+        assert_eq!(r.resolved_blocks, 1);
+        assert_eq!(r.decisions[0].choice, "theirs");
+    }
+
+    #[test]
+    fn test_auto_resolve_whitespace_only() {
+        use crate::conflict_engine::auto_resolve_file;
+        let base = "a\nb\nc\n";
+        let working = "a\n<<<<<<< HEAD\nb\n=======\n  b  \n>>>>>>> remote\nc\n";
+        let r = auto_resolve_file("a.txt", working, Some(base));
+        assert_eq!(r.resolved_blocks, 1);
+        assert_eq!(r.decisions[0].choice, "ours");
+    }
+
+    #[test]
+    fn test_auto_resolve_protected_file() {
+        use crate::conflict_engine::auto_resolve_file;
+        let working = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> r\n";
+        let r = auto_resolve_file("proj.csproj", working, Some("base"));
+        assert!(r.skipped);
+        assert!(r.skip_reason.contains("工程文件保护"));
+    }
+
+    #[test]
+    fn test_auto_resolve_no_base() {
+        use crate::conflict_engine::auto_resolve_file;
+        let working = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> r\n";
+        let r = auto_resolve_file("a.txt", working, None);
+        assert!(r.skipped);
+        assert!(r.skip_reason.contains("无 base"));
+    }
+
+    #[test]
+    fn test_auto_resolve_real_conflict_skipped() {
+        use crate::conflict_engine::auto_resolve_file;
+        let base = "a\nb\nc\n";
+        // 双方都改了 b 且内容都不在 base 中 → 需人工
+        let working = "a\n<<<<<<< HEAD\nLOCAL\n=======\nREMOTE\n>>>>>>> r\nc\n";
+        let r = auto_resolve_file("a.txt", working, Some(base));
+        assert_eq!(r.resolved_blocks, 0);
+        assert!(r.skipped);
+    }
+
     #[tokio::test]
     #[ignore = "依赖本机测试仓库，见上方说明"]
     async fn test_git_remote_url_repo_a() {

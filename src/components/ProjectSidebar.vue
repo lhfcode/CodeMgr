@@ -18,6 +18,8 @@ import {
   AddOutline,
   ChevronDownOutline,
   ChevronForwardOutline,
+  CopyOutline,
+  ColorPaletteOutline,
 } from "@vicons/ionicons5";
 import { NIcon } from "naive-ui";
 import { api, type Project, type RepoStatus } from "../api";
@@ -29,6 +31,7 @@ const props = defineProps<{ collapsed?: boolean }>();
 const emit = defineEmits<{
   openAdd: [];
   openSettings: [];
+  openPalette: [];
   batchUpdate: [];
   pullProject: [p: Project];
 }>();
@@ -38,20 +41,41 @@ const projectStore = useProjectStore();
 const renderIcon = (icon: any) => () =>
   h(NIcon, null, { default: () => h(icon) });
 
-const menuOptions = [
-  { label: "立即更新 (pull)", key: "pull", icon: renderIcon(CloudDownloadOutline) },
-  { label: "打开目录", key: "explorer", icon: renderIcon(FolderOpenOutline) },
-  { label: "VS Code 打开", key: "vscode", icon: renderIcon(CodeSlashOutline) },
-  { label: "终端打开", key: "terminal", icon: renderIcon(TerminalOutline) },
-  { type: "divider", key: "d1" },
-  { label: "设置分组…", key: "group", icon: renderIcon(OptionsOutline) },
-  { label: "移除项目", key: "remove", icon: renderIcon(TrashOutline) },
-];
+const COLOR_CHOICES = ["", "#e8622d", "#d03050", "#f0a020", "#18a058", "#2080f0", "#8a2be2"];
+
+const menuOptions = computed(() => {
+  const p = menuTarget.value;
+  return [
+    { label: "立即更新 (pull)", key: "pull", icon: renderIcon(CloudDownloadOutline) },
+    { label: "打开目录", key: "explorer", icon: renderIcon(FolderOpenOutline) },
+    { label: "VS Code 打开", key: "vscode", icon: renderIcon(CodeSlashOutline) },
+    { label: "终端打开", key: "terminal", icon: renderIcon(TerminalOutline) },
+    { type: "divider", key: "d1" },
+    { label: "复制路径", key: "copyPath", icon: renderIcon(CopyOutline) },
+    { label: "复制名称", key: "copyName", icon: renderIcon(CopyOutline) },
+    { type: "divider", key: "d2" },
+    { label: "设置别名…", key: "alias", icon: renderIcon(OptionsOutline) },
+    { label: "设置颜色…", key: "color", icon: renderIcon(ColorPaletteOutline) },
+    {
+      label: p?.auto_update ? "✓ 自动更新（定时拉取）" : "自动更新（定时拉取）",
+      key: "autoUpdate",
+    },
+    { type: "divider", key: "d3" },
+    { label: "设置分组…", key: "group", icon: renderIcon(OptionsOutline) },
+    { label: "移除项目", key: "remove", icon: renderIcon(TrashOutline) },
+  ];
+});
 
 const menuX = ref(0);
 const menuY = ref(0);
 const menuShow = ref(false);
 const menuTarget = ref<Project | null>(null);
+
+const aliasEditShow = ref(false);
+const aliasEditValue = ref("");
+const aliasEditPath = ref("");
+const colorPickShow = ref(false);
+const colorPickPath = ref("");
 
 const groupEditShow = ref(false);
 const groupEditValue = ref<string | null>(null);
@@ -112,6 +136,29 @@ function onMenuSelect(key: string) {
     case "terminal":
       api.openIn(p.path, key).catch((e) => window.$message?.error(String(e)));
       break;
+    case "copyPath":
+      navigator.clipboard.writeText(p.path);
+      window.$message?.success("路径已复制");
+      break;
+    case "copyName":
+      navigator.clipboard.writeText(p.alias || p.name);
+      window.$message?.success("名称已复制");
+      break;
+    case "alias":
+      aliasEditPath.value = p.path;
+      aliasEditValue.value = p.alias;
+      aliasEditShow.value = true;
+      break;
+    case "color":
+      colorPickPath.value = p.path;
+      colorPickShow.value = true;
+      break;
+    case "autoUpdate":
+      projectStore.setMeta(p.path, { auto_update: !p.auto_update });
+      window.$message?.success(
+        p.auto_update ? "已关闭自动更新" : "已开启自动更新（按设置页的间隔定时拉取）",
+      );
+      break;
     case "group":
       groupEditPath.value = p.path;
       groupEditValue.value = p.group || null;
@@ -122,6 +169,19 @@ function onMenuSelect(key: string) {
       removeConfirmShow.value = true;
       break;
   }
+}
+
+async function saveAlias() {
+  await projectStore.setMeta(aliasEditPath.value, {
+    alias: aliasEditValue.value.trim(),
+  });
+  aliasEditShow.value = false;
+  window.$message?.success("别名已更新");
+}
+
+async function pickColor(color: string) {
+  await projectStore.setMeta(colorPickPath.value, { color });
+  colorPickShow.value = false;
 }
 
 async function saveGroup() {
@@ -293,6 +353,15 @@ function toggleGroup(group: string) {
         </template>
       </n-input>
       <n-space size="small" style="margin-top: 8px" align="center">
+        <n-button
+          quaternary
+          circle
+          size="small"
+          title="命令面板 (Ctrl+P)：搜仓库或动作"
+          @click="emit('openPalette')"
+        >
+          <template #icon><n-icon :component="SearchOutline" /></template>
+        </n-button>
         <n-checkbox
           v-model:checked="projectStore.batchMode"
           size="small"
@@ -360,13 +429,31 @@ function toggleGroup(group: string) {
                     : projectStore.checkedPaths.filter((c) => c !== p.path))
               "
             />
+            <span
+              v-if="p.color"
+              class="proj-dot"
+              :style="{ background: p.color }"
+            />
             <n-icon
               :component="p.vcs === 'git' ? GitNetworkOutline : FolderOpenOutline"
               :color="p.vcs === 'git' ? '#e8622d' : '#3a8ee6'"
               size="14"
               style="flex: none"
             />
-            <span class="proj-name">{{ p.name }}</span>
+            <span
+              class="proj-name"
+              :title="p.alias ? `别名：${p.alias}（原名 ${p.name}）` : p.path"
+            >
+              {{ projectStore.displayName(p) }}
+            </span>
+            <n-icon
+              v-if="p.auto_update"
+              :component="CloudDownloadOutline"
+              size="12"
+              color="#18a058"
+              title="已开启定时自动更新"
+              style="flex: none"
+            />
             <StatusBadge :status="projectStore.statuses[p.path]" />
           </div>
         </template>
@@ -444,6 +531,39 @@ function toggleGroup(group: string) {
       </n-card>
     </n-modal>
   </div>
+
+  <!-- 别名 / 颜色弹窗（模板根部，折叠/展开态共用） -->
+  <n-modal v-model:show="aliasEditShow">
+    <n-card title="设置别名" style="width: 420px" :bordered="false">
+      <n-input
+        v-model:value="aliasEditValue"
+        placeholder="输入显示别名，留空为原名"
+        @keyup.enter="saveAlias"
+      />
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="aliasEditShow = false">取消</n-button>
+          <n-button type="primary" @click="saveAlias">保存</n-button>
+        </n-space>
+      </template>
+    </n-card>
+  </n-modal>
+  <n-modal v-model:show="colorPickShow">
+    <n-card title="设置颜色标记" style="width: 360px" :bordered="false">
+      <div class="color-grid">
+        <button
+          v-for="c in COLOR_CHOICES"
+          :key="c"
+          class="color-cell"
+          :style="c ? { background: c } : { border: '1px dashed #ccc' }"
+          :title="c ? '设为该色' : '清除标记'"
+          @click="pickColor(c)"
+        >
+          {{ c ? "" : "无" }}
+        </button>
+      </div>
+    </n-card>
+  </n-modal>
 </template>
 
 <style scoped>
@@ -515,6 +635,31 @@ function toggleGroup(group: string) {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13px;
+}
+.proj-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.color-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 40px);
+  gap: 8px;
+  justify-content: center;
+  padding: 8px 0;
+}
+.color-cell {
+  width: 40px;
+  height: 32px;
+  border-radius: 6px;
+  cursor: pointer;
+  border: none;
+  color: #999;
+  font-size: 12px;
+}
+.color-cell:hover {
+  transform: scale(1.08);
 }
 
 /* 折叠态 */

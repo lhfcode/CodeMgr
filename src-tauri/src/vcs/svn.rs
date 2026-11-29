@@ -87,6 +87,8 @@ pub async fn status(path: &str, exe: &str) -> RepoStatus {
                 status: name.to_string(),
                 staged: false,
                 conflict,
+                conflict_kind: if conflict { "text".into() } else { String::new() },
+                conflict_blocks: None,
             });
         }
     }
@@ -301,4 +303,55 @@ fn join(base: &str, rel: &str) -> String {
     let mut p = std::path::PathBuf::from(base);
     p.push(rel);
     p.to_string_lossy().into_owned()
+}
+
+/// 读取 svn 冲突文件的 base 内容（.r<oldRev> 辅助文件，取 revision 较小者）
+pub fn conflict_base_content(path: &str, file: &str) -> Option<String> {
+    let dir = std::path::PathBuf::from(path);
+    let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    let read_dir = std::fs::read_dir(&dir).ok()?;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stripped) = name.strip_prefix(&format!("{}.", file)) {
+            if let Some(num) = stripped.strip_prefix(".r") {
+                if let Ok(rev) = num.parse::<u32>() {
+                    revs.push((rev, entry.path()));
+                }
+            }
+        }
+    }
+    revs.sort_by_key(|(rev, _)| *rev);
+    let (_, base_path) = revs.first()?;
+    std::fs::read_to_string(base_path).ok()
+}
+
+/// manual 冲突按侧解决：ours = .mine 工作区内容；theirs = 较大 revision 的 .r 文件
+pub fn resolve_manual_copy(path: &str, file: &str, side: &str) -> Result<(), String> {
+    let dir = std::path::PathBuf::from(path);
+    let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(&dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stripped) = name.strip_prefix(&format!("{}.", file)) {
+                if let Some(num) = stripped.strip_prefix(".r") {
+                    if let Ok(rev) = num.parse::<u32>() {
+                        revs.push((rev, entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    revs.sort_by_key(|(rev, _)| *rev);
+    let target = match side {
+        // ours：svn 冲突时工作区文件保持本地内容，直接用
+        "ours" => None,
+        _ => revs.last().map(|(_, p)| p.clone()),
+    };
+    if let Some(src) = target {
+        let content = std::fs::read_to_string(&src)
+            .map_err(|e| format!("读取 {} 失败: {}", src.display(), e))?;
+        let dst = join(path, file);
+        std::fs::write(&dst, content).map_err(|e| format!("写入失败: {}", e))?;
+    }
+    Ok(())
 }

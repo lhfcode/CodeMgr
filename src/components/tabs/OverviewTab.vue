@@ -1,18 +1,30 @@
 <script setup lang="ts">
 /**
- * 概览页：分支信息、变更统计、快捷操作
+ * 概览页：分支信息、变更统计、快捷操作、上次更新时间、诊断入口
  */
 import { computed, ref } from "vue";
 import { api, type Project } from "../../api";
 import { useProjectStore } from "../../stores/projects";
+import DiagnosisDialog from "../DiagnosisDialog.vue";
 
 const props = defineProps<{ project: Project }>();
 const emit = defineEmits<{ goto: [tab: string] }>();
 
 const projectStore = useProjectStore();
 const checking = ref(false);
+const diagShow = ref(false);
 
 const status = computed(() => projectStore.statuses[props.project.path]);
+
+const lastFetchedText = computed(() => {
+  const ts = status.value?.last_fetched;
+  if (!ts) return null;
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return `${Math.floor(diff / 86_400_000)} 天前`;
+});
 
 const counts = computed(() => {
   const s = status.value;
@@ -81,6 +93,10 @@ async function checkRemote() {
         </n-tag>
         <span v-else>—</span>
       </n-descriptions-item>
+      <n-descriptions-item label="上次拉取">
+        <span v-if="lastFetchedText">{{ lastFetchedText }}</span>
+        <span v-else style="color: #bbb">无记录</span>
+      </n-descriptions-item>
     </n-descriptions>
 
     <div class="stat-grid">
@@ -103,7 +119,12 @@ async function checkRemote() {
       <n-button v-if="project.vcs === 'svn'" size="small" :loading="checking" @click="checkRemote">
         检查远端更新（较慢）
       </n-button>
+      <n-button size="small" @click="diagShow = true">
+        仓库诊断
+      </n-button>
     </n-space>
+
+    <DiagnosisDialog v-model:show="diagShow" :project="project" />
   </div>
 </template>
 

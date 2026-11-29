@@ -8,6 +8,7 @@ const DEFAULTS: AppSettings = {
   scan_depth: 3,
   auto_refresh_secs: 0,
   auto_check_update: true,
+  auto_update_interval_mins: 0,
 };
 
 export const useSettingsStore = defineStore("settings", () => {

@@ -3,7 +3,7 @@
  * 设置对话框：工具路径、扫描深度、自动刷新、关于与更新
  */
 import { onMounted, reactive, ref, watch } from "vue";
-import { api, type AppSettings } from "../api";
+import { api, type AppSettings, type UpdateLogEntry } from "../api";
 import { useSettingsStore } from "../stores/settings";
 import { checkNewVersion } from "../version";
 
@@ -16,8 +16,17 @@ const form = reactive<AppSettings>({
   scan_depth: 3,
   auto_refresh_secs: 0,
   auto_check_update: true,
+  auto_update_interval_mins: 0,
 });
 const saving = ref(false);
+const autoLog = ref<UpdateLogEntry[]>([]);
+
+function loadAutoLog() {
+  api
+    .getAutoLog()
+    .then((l) => (autoLog.value = l.slice(0, 10)))
+    .catch(() => {});
+}
 
 // 关于与更新
 const appVersion = ref("");
@@ -38,6 +47,7 @@ onMounted(async () => {
   } catch {
     // 忽略
   }
+  loadAutoLog();
 });
 
 watch(show, (v) => {
@@ -137,6 +147,23 @@ function openDownload() {
             启动时自动检查新版本
           </n-checkbox>
         </n-form-item>
+        <n-form-item label="定时自动拉取">
+          <n-select
+            v-model:value="form.auto_update_interval_mins"
+            :options="[
+              { label: '关闭', value: 0 },
+              { label: '每 30 分钟', value: 30 },
+              { label: '每 1 小时', value: 60 },
+              { label: '每 2 小时', value: 120 },
+              { label: '每 4 小时', value: 240 },
+            ]"
+          />
+        </n-form-item>
+        <n-form-item label=" ">
+          <span style="color: #999; font-size: 12px">
+            仅对开启了「自动更新」的仓库生效（右键仓库 → 自动更新）
+          </span>
+        </n-form-item>
       </n-form>
 
       <n-divider style="margin: 8px 0 14px" />
@@ -169,6 +196,16 @@ function openDownload() {
               前往下载 v{{ updateResult.latest }}
             </n-button>
           </n-space>
+        </div>
+        <div v-if="autoLog.length > 0" class="about-row" style="align-items: flex-start">
+          <span class="about-label">最近自动拉取</span>
+          <div class="auto-log">
+            <div v-for="(l, i) in autoLog" :key="i" class="auto-log-line">
+              <span :class="l.ok ? 'ok' : 'fail'">{{ l.ok ? "✓" : "✗" }}</span>
+              {{ l.project }} · {{ l.time.slice(11, 16) }}
+              <span v-if="l.has_conflict" style="color: #d03050">（冲突）</span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -211,5 +248,21 @@ function openDownload() {
   white-space: nowrap;
   max-width: 320px;
   color: #666;
+}
+.auto-log {
+  max-height: 110px;
+  overflow: auto;
+  font-size: 12px;
+  color: #666;
+  flex: 1;
+}
+.auto-log-line {
+  padding: 2px 0;
+}
+.auto-log-line .ok {
+  color: #18a058;
+}
+.auto-log-line .fail {
+  color: #d03050;
 }
 </style>

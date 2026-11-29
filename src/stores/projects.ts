@@ -17,6 +17,11 @@ export const useProjectStore = defineStore("projects", () => {
     () => projects.value.find((p) => p.path === selectedPath.value) ?? null,
   );
 
+  /** 显示名：别名优先 */
+  function displayName(p: Project): string {
+    return p.alias || p.name;
+  }
+
   /** 按搜索词过滤后的项目 */
   const filteredProjects = computed(() => {
     const kw = search.value.trim().toLowerCase();
@@ -24,7 +29,8 @@ export const useProjectStore = defineStore("projects", () => {
     return projects.value.filter(
       (p) =>
         p.name.toLowerCase().includes(kw) ||
-        p.path.toLowerCase().includes(kw),
+        p.path.toLowerCase().includes(kw) ||
+        (p.alias && p.alias.toLowerCase().includes(kw)),
     );
   });
 
@@ -73,6 +79,18 @@ export const useProjectStore = defineStore("projects", () => {
     }
   }
 
+  /** 设置别名 / 颜色标记 */
+  async function setMeta(
+    path: string,
+    patch: Partial<Pick<Project, "alias" | "color" | "auto_update">>,
+  ) {
+    const p = projects.value.find((x) => x.path === path);
+    if (p) {
+      Object.assign(p, patch);
+      await persist();
+    }
+  }
+
   async function refreshStatus(path: string) {
     const p = projects.value.find((x) => x.path === path);
     if (!p) return;
@@ -88,6 +106,7 @@ export const useProjectStore = defineStore("projects", () => {
         conflict_count: 0,
         clean: false,
         error: String(e),
+        last_fetched: null,
       };
     }
   }
@@ -128,11 +147,13 @@ export const useProjectStore = defineStore("projects", () => {
     loaded,
     filteredProjects,
     groups,
+    displayName,
     load,
     persist,
     addProject,
     removeProject,
     setGroup,
+    setMeta,
     refreshStatus,
     refreshAll,
     select,

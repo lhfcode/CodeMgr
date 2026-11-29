@@ -10,6 +10,15 @@ pub struct Project {
     /// 分组名，空字符串表示默认分组
     #[serde(default)]
     pub group: String,
+    /// 显示别名（重名仓库消歧）
+    #[serde(default)]
+    pub alias: String,
+    /// 列表色点颜色（空 = 无色标）
+    #[serde(default)]
+    pub color: String,
+    /// 参与定时自动更新
+    #[serde(default)]
+    pub auto_update: bool,
 }
 
 /// 单个文件的变更信息
@@ -21,6 +30,13 @@ pub struct FileChange {
     /// 是否已暂存（git 专用；svn 恒为 false）
     pub staged: bool,
     pub conflict: bool,
+    /// 冲突类型："" = 非冲突；"text" = 文本冲突（有标记）；
+    /// "binary" = 二进制冲突；"deleted" = 双方删除；"delete_modify" = 一侧删一侧改
+    #[serde(default)]
+    pub conflict_kind: String,
+    /// 文本冲突块数（git 由 diff --check 统计；text 类型有效）
+    #[serde(default)]
+    pub conflict_blocks: Option<u32>,
 }
 
 /// 仓库状态
@@ -35,6 +51,9 @@ pub struct RepoStatus {
     pub conflict_count: usize,
     pub clean: bool,
     pub error: Option<String>,
+    /// 上次成功拉取/更新的毫秒时间戳（null = 无记录）
+    #[serde(default)]
+    pub last_fetched: Option<i64>,
 }
 
 /// 提交历史条目
@@ -94,6 +113,9 @@ pub struct Settings {
     /// 启动时自动检查更新
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// 定时自动拉取间隔（分钟），0 = 关闭
+    #[serde(default)]
+    pub auto_update_interval_mins: u32,
 }
 
 fn default_true() -> bool {
@@ -108,6 +130,7 @@ impl Default for Settings {
             scan_depth: 3,
             auto_refresh_secs: 0,
             auto_check_update: true,
+            auto_update_interval_mins: 0,
         }
     }
 }
@@ -134,4 +157,67 @@ pub struct OpResult {
 pub struct ToolsInfo {
     pub svn_path: Option<String>,
     pub vscode_path: Option<String>,
+}
+
+/// 数据目录信息（供设置页展示）
+#[derive(Debug, Clone, Serialize)]
+pub struct DataInfo {
+    pub path: String,
+    /// "portable" | "default"
+    pub mode: String,
+}
+
+/// 仓库诊断结果
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Diagnosis {
+    /// 仓库数据目录大小（MB）
+    pub size_mb: f64,
+    /// 最近一次提交时间（git: HEAD；svn: last-changed-date）
+    pub last_commit_date: Option<String>,
+    /// 不活跃本地分支（超过 90 天未提交）
+    pub inactive_branches: Vec<BranchInfo>,
+    /// 本地分支与远程同名（origin/ 前缀消歧后重名）
+    pub duplicate_branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub last_commit: String,
+}
+
+/// 冲突自动求解报告（按文件）
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoResolveFileResult {
+    pub file: String,
+    pub total_blocks: u32,
+    pub resolved_blocks: u32,
+    /// 被跳过的原因（工程文件保护 / 无 base 信息 / 存在需人工判断的块）
+    pub skipped: bool,
+    pub skip_reason: String,
+    /// 每块的决策与理由
+    pub decisions: Vec<AutoResolveDecision>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoResolveDecision {
+    pub start_line: usize,
+    /// "ours" | "theirs"
+    pub choice: String,
+    pub reason: String,
+}
+
+/// 批量/自动更新执行日志条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateLogEntry {
+    /// ISO 时间
+    pub time: String,
+    /// "manual" | "auto"
+    pub kind: String,
+    pub project: String,
+    pub path: String,
+    pub ok: bool,
+    pub has_conflict: bool,
+    /// 输出摘要（截断）
+    pub summary: String,
 }
