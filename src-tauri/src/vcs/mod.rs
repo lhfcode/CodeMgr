@@ -1,7 +1,9 @@
 pub mod git;
 pub mod svn;
 
-use crate::models::{BlockChoice, ConflictBlock, ConflictFile};
+use std::collections::HashMap;
+
+use crate::models::{BlockChoice, ConflictBlock, CompareRow, ConflictCompare, ConflictFile};
 
 /// 解析文件中的冲突标记块
 /// 支持 git 风格（<<<<<<< / ======= / >>>>>>>）与 svn diff3 风格（含 ||||||| base 段）
@@ -44,6 +46,66 @@ pub fn parse_conflict_blocks(content: &str) -> Vec<ConflictBlock> {
     blocks
 }
 
+/// 构造双栏对比数据：左=本地候选（各冲突块取本地），右=传入候选（各冲突块取传入）
+/// 两侧除冲突块外完全相同，因此按块对齐即可，无需 diff
+pub fn build_compare(content: &str) -> ConflictCompare {
+    let blocks = parse_conflict_blocks(content);
+    // 以冲突块的起始行号为键，便于逐行扫描时命中
+    let index: HashMap<usize, &ConflictBlock> =
+        blocks.iter().map(|b| (b.start_line, b)).collect();
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut local: Vec<String> = Vec::new();
+    let mut remote: Vec<String> = Vec::new();
+    let mut rows: Vec<CompareRow> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line_no = i + 1;
+        if lines[i].starts_with("<<<<<<<") {
+            if let Some(b) = index.get(&line_no) {
+                // 按块对齐：取两侧行数较大者，较少的一侧缺行处为 None 占位；
+                // 两侧都为空（手改标记等极端情况）也保留一行，保证块头在选择视图中可见
+                let n = b.ours.len().max(b.theirs.len()).max(1);
+                for k in 0..n {
+                    let l = b.ours.get(k).map(|s| {
+                        local.push(s.clone());
+                        local.len()
+                    });
+                    let r = b.theirs.get(k).map(|s| {
+                        remote.push(s.clone());
+                        remote.len()
+                    });
+                    rows.push(CompareRow {
+                        local: l,
+                        remote: r,
+                        block: Some(b.start_line),
+                    });
+                }
+                // 跳过整块：直接续到 >>>>>>> 所在行之后
+                i = b.end_line;
+                continue;
+            }
+        }
+
+        // 冲突块外的上下文行：两侧完全相同
+        local.push(lines[i].to_string());
+        remote.push(lines[i].to_string());
+        rows.push(CompareRow {
+            local: Some(local.len()),
+            remote: Some(remote.len()),
+            block: None,
+        });
+        i += 1;
+    }
+
+    ConflictCompare {
+        local,
+        remote,
+        rows,
+    }
+}
+
 /// 按用户选择重写文件，解决冲突块（从磁盘读取）
 pub fn resolve_blocks_in_file(
     file_path: &str,
@@ -64,6 +126,9 @@ pub fn resolve_blocks_in_file_with_path(
     let mut mode: u8 = 0;
     let mut ours: Vec<String> = Vec::new();
     let mut theirs: Vec<String> = Vec::new();
+    // 当前块的原始行（含 <<<<<<< / ||||||| / ======= / >>>>>>> 标记），
+    // 未选择的块必须原样写回，避免只剩半边标记导致文件损坏
+    let mut raw_block: Vec<String> = Vec::new();
     let mut start = 0usize;
     let mut written_blocks = 0usize;
 
@@ -77,18 +142,23 @@ pub fn resolve_blocks_in_file_with_path(
             mode = 1;
             ours.clear();
             theirs.clear();
+            raw_block.clear();
+            raw_block.push(line.to_string());
             start = line_no;
             continue;
         }
         if mode == 1 && (line.starts_with("=======") || line.starts_with("|||||||")) {
+            raw_block.push(line.to_string());
             mode = if line.starts_with("=======") { 2 } else { 8 };
             continue;
         }
         if mode == 8 && line.starts_with("=======") {
+            raw_block.push(line.to_string());
             mode = 2;
             continue;
         }
         if mode == 2 && line.starts_with(">>>>>>>") {
+            raw_block.push(line.to_string());
             match find_choice(start) {
                 Some(c) => {
                     match c.choice.as_str() {
@@ -103,11 +173,8 @@ pub fn resolve_blocks_in_file_with_path(
                     written_blocks += 1;
                 }
                 None => {
-                    // 未选择的块保留原样
-                    out_lines.push("<<<<<<<".to_string());
-                    out_lines.extend(ours.iter().cloned());
-                    out_lines.extend(theirs.iter().cloned());
-                    out_lines.push(">>>>>>>".to_string());
+                    // 未选择的块原样保留（标记行、base 段都不动）
+                    out_lines.extend(raw_block.iter().cloned());
                 }
             }
             mode = 0;
@@ -115,8 +182,16 @@ pub fn resolve_blocks_in_file_with_path(
         }
         match mode {
             0 => out_lines.push(line.to_string()),
-            1 => ours.push(line.to_string()),
-            2 => theirs.push(line.to_string()),
+            1 => {
+                ours.push(line.to_string());
+                raw_block.push(line.to_string());
+            }
+            2 => {
+                theirs.push(line.to_string());
+                raw_block.push(line.to_string());
+            }
+            // diff3 base 段：只保留原始行
+            8 => raw_block.push(line.to_string()),
             _ => {}
         }
     }
@@ -140,8 +215,10 @@ pub fn read_conflict_file(project_path: &str, file: &str) -> Result<ConflictFile
     p.push(file);
     let content = std::fs::read_to_string(&p)
         .map_err(|e| format!("读取文件失败: {}", e))?;
+    let blocks = parse_conflict_blocks(&content);
     Ok(ConflictFile {
         path: file.to_string(),
-        blocks: parse_conflict_blocks(&content),
+        compare: build_compare(&content),
+        blocks,
     })
 }

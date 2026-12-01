@@ -92,6 +92,30 @@ pub struct ConflictBlock {
 pub struct ConflictFile {
     pub path: String,
     pub blocks: Vec<ConflictBlock>,
+    /// 双栏对比数据（左=本地候选，右=传入候选）
+    pub compare: ConflictCompare,
+}
+
+/// 双栏对比的一行：左右两侧按行对齐
+#[derive(Debug, Clone, Serialize)]
+pub struct CompareRow {
+    /// 本地候选文件中的 1-based 行号（None = 该侧无对应行，前端画占位）
+    pub local: Option<usize>,
+    /// 传入候选文件中的 1-based 行号（None = 该侧无对应行）
+    pub remote: Option<usize>,
+    /// 所属冲突块的 start_line（与 ConflictBlock.start_line 一致，前端用它关联 choices）；None = 两侧相同的上下文行
+    pub block: Option<usize>,
+}
+
+/// 冲突文件的双栏对比数据
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ConflictCompare {
+    /// 本地候选全文（所有冲突块取本地）
+    pub local: Vec<String>,
+    /// 传入候选全文（所有冲突块取传入）
+    pub remote: Vec<String>,
+    /// 对齐后的行
+    pub rows: Vec<CompareRow>,
 }
 
 /// 冲突块解决选择

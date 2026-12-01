@@ -1,6 +1,5 @@
 use crate::models::{BranchInfo, DiffResult, FileChange, LogEntry, RepoStatus};
 use crate::proc;
-use std::collections::HashMap;
 
 const TIMEOUT_FAST: u64 = 20;
 const TIMEOUT_NET: u64 = 300;
@@ -130,23 +129,22 @@ pub async fn status(path: &str) -> RepoStatus {
         }
     }
 
-    // 冲突精确建模：XY 码定类型，diff --check 数块数，numstat 识别二进制
+    // 冲突精确建模：XY 码定类型，解析工作区内容数块数（兼容 git / svn diff3），按内容识别二进制
     if !unmerged.is_empty() {
-        let marker_counts = leftover_marker_counts(path).await;
-        let binaries = binary_conflict_files(path, &unmerged).await;
         for (p, xy) in &unmerged {
+            let binary = is_binary_file(path, p);
             let kind = match xy.as_str() {
                 "DD" => "deleted",
                 "AU" | "UD" | "UA" | "DU" => "delete_modify",
                 "AA" => {
-                    if binaries.contains(p) {
+                    if binary {
                         "binary"
                     } else {
                         "text"
                     }
                 }
                 _ => {
-                    if binaries.contains(p) {
+                    if binary {
                         "binary"
                     } else {
                         "text"
@@ -154,7 +152,7 @@ pub async fn status(path: &str) -> RepoStatus {
                 }
             };
             let blocks = if kind == "text" {
-                marker_counts.get(p).copied()
+                count_conflict_blocks(path, p)
             } else {
                 None
             };
@@ -174,45 +172,29 @@ pub async fn status(path: &str) -> RepoStatus {
     st
 }
 
-/// `git diff --check` 统计每个冲突文件的 leftover conflict marker 行数
-/// 冲突块数 ≈ marker 行数 / 3（<<<<<<< ======= >>>>>>> 各一行）
-async fn leftover_marker_counts(path: &str) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
-    let out = match git(path, &["diff", "--check"], TIMEOUT_FAST).await {
-        Ok(o) if o.success() => o,
-        _ => return map,
-    };
-    for line in out.stdout.lines() {
-        // 形如 "path:line: leftover conflict marker"
-        if !line.contains("leftover conflict marker") {
-            continue;
-        }
-        if let Some(idx) = line.rfind(':') {
-            // 去掉 ":line: leftover..."，剩下 path
-            let before_line = &line[..idx];
-            let path_end = before_line.rfind(':').unwrap_or(before_line.len());
-            let file = &line[..path_end];
-            *map.entry(file.to_string()).or_insert(0) += 1;
-        }
-    }
-    map
+/// 统计文本冲突文件的冲突块数：直接解析工作区内容，兼容 git 风格与 svn / diff3 风格
+/// （不能用 `git diff --check` 的 marker 行数代替：一块有 3 或 4 行标记，块数会被放大 3~4 倍）
+pub fn count_conflict_blocks(project_path: &str, file: &str) -> Option<u32> {
+    let content = std::fs::read_to_string(path_join(project_path, file)).ok()?;
+    Some(crate::vcs::parse_conflict_blocks(&content).len() as u32)
 }
 
-/// 识别二进制冲突文件（numstat 中 added/deleted 为 "-"）
-async fn binary_conflict_files(path: &str, unmerged: &[(String, String)]) -> Vec<String> {
-    let out = match git(path, &["diff", "--numstat"], TIMEOUT_FAST).await {
-        Ok(o) if o.success() => o,
-        _ => return Vec::new(),
+/// 冲突文件是否为二进制：沿用 git 的启发式（前 8000 字节含 NUL），并补充「不是合法 UTF-8」也按二进制处理。
+/// 注意不能依赖 `git diff --numstat`：merge 冲突期间它对未合并路径输出的是 "0 0"，识别不出二进制。
+pub fn is_binary_file(project_path: &str, file: &str) -> bool {
+    use std::io::Read;
+    let p = path_join(project_path, file);
+    let Ok(mut f) = std::fs::File::open(&p) else {
+        return false;
     };
-    let unmerged_set: std::collections::HashSet<&str> =
-        unmerged.iter().map(|(p, _)| p.as_str()).collect();
-    out.stdout
-        .lines()
-        .filter(|l| l.starts_with("-\t-\t"))
-        .filter_map(|l| l.splitn(3, '\t').nth(2))
-        .filter(|p| unmerged_set.contains(*p))
-        .map(|p| p.to_string())
-        .collect()
+    let mut head = [0u8; 8000];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if head[..n].contains(&0) {
+        return true;
+    }
+    std::fs::read_to_string(&p).is_err()
 }
 
 pub async fn diff(path: &str, file: &str, untracked: bool) -> Result<DiffResult, String> {

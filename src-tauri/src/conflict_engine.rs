@@ -150,12 +150,22 @@ pub fn auto_resolve_file(
         return result;
     }
 
-    // 写回（未决策的块保留原样）
+    // 写回（未决策的块原样保留）
     if let Err(e) = crate::vcs::resolve_blocks_in_file_with_path(file, &choices, working_content) {
         result.skipped = true;
         result.skip_reason = format!("写入失败: {}", e);
         result.resolved_blocks = 0;
         result.decisions.clear();
+        return result;
+    }
+
+    // 只解决了部分块：剩余块仍需人工，文件不能整体标记为已解决
+    if result.resolved_blocks < result.total_blocks {
+        result.skipped = true;
+        result.skip_reason = format!(
+            "仍有 {} 块需人工处理",
+            result.total_blocks - result.resolved_blocks
+        );
     }
     result
 }

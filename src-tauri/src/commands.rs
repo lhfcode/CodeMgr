@@ -207,8 +207,8 @@ pub async fn auto_resolve_conflicts(
 
         let mut r = crate::conflict_engine::auto_resolve_file(file, &working, base.as_deref());
 
-        // 写回成功后标记解决
-        if r.resolved_blocks > 0 {
+        // 全部块都解决后才标记；部分解决的文件保留冲突状态，剩余块仍需人工
+        if r.resolved_blocks > 0 && !r.skipped {
             let mark = if vcs == "git" {
                 git::mark_resolved(&path, std::slice::from_ref(file)).await
             } else {

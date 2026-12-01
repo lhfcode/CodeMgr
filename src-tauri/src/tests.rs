@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::vcs::{parse_conflict_blocks, resolve_blocks_in_file};
+    use crate::vcs::{build_compare, parse_conflict_blocks, resolve_blocks_in_file};
     use crate::models::BlockChoice;
 
     // ---------- 集成测试：对真实测试仓库验证 VCS 命令链路 ----------
@@ -241,6 +241,126 @@ mod tests {
         assert_eq!(blocks[1].theirs, vec!["4"]);
     }
 
+    // ---------- 冲突双栏对比 ----------
+
+    #[test]
+    fn test_build_compare_single_block() {
+        let content = "a\n<<<<<<< HEAD\nours1\nours2\n=======\ntheirs1\n>>>>>>> feature\nb\n";
+        let c = build_compare(content);
+        assert_eq!(c.local, vec!["a", "ours1", "ours2", "b"]);
+        assert_eq!(c.remote, vec!["a", "theirs1", "b"]);
+        // 冲突块按两侧行数较大者对齐：ours 2 行 vs theirs 1 行 → 2 行
+        assert_eq!(c.rows.len(), 4);
+        assert_eq!(
+            (c.rows[0].local, c.rows[0].remote, c.rows[0].block),
+            (Some(1), Some(1), None)
+        );
+        assert_eq!(
+            (c.rows[1].local, c.rows[1].remote, c.rows[1].block),
+            (Some(2), Some(2), Some(2))
+        );
+        // ours 比 theirs 多出的行：右侧为 None 占位
+        assert_eq!(
+            (c.rows[2].local, c.rows[2].remote, c.rows[2].block),
+            (Some(3), None, Some(2))
+        );
+        assert_eq!(
+            (c.rows[3].local, c.rows[3].remote, c.rows[3].block),
+            (Some(4), Some(3), None)
+        );
+
+        // theirs 比 ours 多行时，左侧多出的行为 None 占位
+        let c2 = build_compare("<<<<<<< HEAD\nx\n=======\ny1\ny2\n>>>>>>> r\n");
+        assert_eq!(c2.local, vec!["x"]);
+        assert_eq!(c2.remote, vec!["y1", "y2"]);
+        assert_eq!(c2.rows.len(), 2);
+        assert_eq!(
+            (c2.rows[0].local, c2.rows[0].remote, c2.rows[0].block),
+            (Some(1), Some(1), Some(1))
+        );
+        assert_eq!(
+            (c2.rows[1].local, c2.rows[1].remote, c2.rows[1].block),
+            (None, Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn test_build_compare_multiple_blocks_diff3() {
+        let content = "<<<<<<< .mine\nmine\n||||||| base\nbase\n=======\nremote\n>>>>>>> .r12\nmid\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> other\n";
+        let c = build_compare(content);
+        assert_eq!(c.local, vec!["mine", "mid", "x"]);
+        assert_eq!(c.remote, vec!["remote", "mid", "y"]);
+        assert_eq!(c.rows.len(), 3);
+        // 两个冲突块分别以各自 start_line 标注；中间上下文行 block 为 None
+        assert_eq!(c.rows[0].block, Some(1));
+        assert_eq!(c.rows[1].block, None);
+        assert_eq!(c.rows[2].block, Some(9));
+        assert_eq!(
+            (c.rows[0].local, c.rows[0].remote),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (c.rows[1].local, c.rows[1].remote),
+            (Some(2), Some(2))
+        );
+        assert_eq!(
+            (c.rows[2].local, c.rows[2].remote),
+            (Some(3), Some(3))
+        );
+    }
+
+    #[test]
+    fn test_build_compare_no_conflict() {
+        let content = "only\nlines\n";
+        let c = build_compare(content);
+        assert_eq!(c.local, vec!["only", "lines"]);
+        assert_eq!(c.remote, vec!["only", "lines"]);
+        assert_eq!(c.rows.len(), 2);
+        assert!(c.rows.iter().all(|r| r.block.is_none()));
+        assert_eq!(
+            (c.rows[0].local, c.rows[0].remote),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (c.rows[1].local, c.rows[1].remote),
+            (Some(2), Some(2))
+        );
+
+        // 空内容返回默认空数据
+        let empty = build_compare("");
+        assert!(empty.local.is_empty() && empty.remote.is_empty() && empty.rows.is_empty());
+    }
+
+    #[test]
+    fn test_build_compare_empty_block() {
+        // 两侧都为空的冲突块（手改标记等极端情况）：保留一行占位，块头仍可见
+        let c = build_compare("<<<<<<< HEAD\n=======\n>>>>>>> r\n");
+        assert!(c.local.is_empty() && c.remote.is_empty());
+        assert_eq!(c.rows.len(), 1);
+        assert_eq!(
+            (c.rows[0].local, c.rows[0].remote, c.rows[0].block),
+            (None, None, Some(1))
+        );
+    }
+
+    #[test]
+    fn test_build_compare_crlf_and_unclosed() {
+        // CRLF 文件：行文本不应残留 \r
+        let content = "a\r\n<<<<<<< H\r\nL\r\n=======\r\nR\r\n>>>>>>> X\r\nb\r\n";
+        let c = build_compare(content);
+        assert_eq!(c.local, vec!["a", "L", "b"]);
+        assert_eq!(c.remote, vec!["a", "R", "b"]);
+        assert_eq!(c.rows.len(), 3);
+        assert_eq!(c.rows[1].block, Some(2));
+
+        // 未闭合的冲突标记：parse 不出块，按普通行处理
+        let unclosed = build_compare("<<<<<<< HEAD\na\n");
+        assert_eq!(unclosed.local, vec!["<<<<<<< HEAD", "a"]);
+        assert_eq!(unclosed.remote, vec!["<<<<<<< HEAD", "a"]);
+        assert_eq!(unclosed.rows.len(), 2);
+        assert!(unclosed.rows.iter().all(|r| r.block.is_none()));
+    }
+
     #[test]
     fn test_resolve_blocks_ours() {
         let dir = std::env::temp_dir().join(format!("codemgr_test_{}", std::process::id()));
@@ -288,6 +408,86 @@ mod tests {
 
         let out = std::fs::read_to_string(&f).unwrap();
         assert_eq!(out, "ours\ntheirs\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- 冲突块计数 / 部分解决 ----------
+
+    #[test]
+    fn test_count_conflict_blocks_parser_based() {
+        use crate::vcs::git::count_conflict_blocks;
+        let dir = std::env::temp_dir().join(format!("codemgr_blocks_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2 个 git 风格块 + 1 个 diff3 块 → 3 块（marker 行数是 3+3+4=10，不能拿来当块数）
+        let content = "a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\nm\n<<<<<<< HEAD\np\n=======\nq\n>>>>>>> b\n<<<<<<< ours\nd\n||||||| base\ne\n=======\nf\n>>>>>>> theirs\n";
+        std::fs::write(dir.join("c.txt"), content).unwrap();
+        assert_eq!(count_conflict_blocks(dir.to_str().unwrap(), "c.txt"), Some(3));
+        // 非 UTF-8（二进制）→ None
+        std::fs::write(dir.join("b.bin"), [0xFFu8, 0xFE, 0x00]).unwrap();
+        assert_eq!(count_conflict_blocks(dir.to_str().unwrap(), "b.bin"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_binary_file() {
+        use crate::vcs::git::is_binary_file;
+        let dir = std::env::temp_dir().join(format!("codemgr_binary_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("text.txt"), "普通文本\r\n第二行\n").unwrap();
+        assert!(!is_binary_file(dir.to_str().unwrap(), "text.txt"));
+        // 前 8000 字节含 NUL → 二进制
+        std::fs::write(dir.join("nul.bin"), [0u8, 1, 2, 3, 0, 0]).unwrap();
+        assert!(is_binary_file(dir.to_str().unwrap(), "nul.bin"));
+        // 不含 NUL 但不是合法 UTF-8（如 GBK / 其它编码）→ 也按二进制处理
+        std::fs::write(dir.join("gbk.txt"), [0xC4, 0xE3, 0xBA, 0xC3]).unwrap();
+        assert!(is_binary_file(dir.to_str().unwrap(), "gbk.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_blocks_partial_keeps_unresolved_raw() {
+        let dir = std::env::temp_dir().join(format!("codemgr_partial_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = "head\n<<<<<<< HEAD\nours A\n=======\ntheirs A\n>>>>>>> x\n<<<<<<< ours\nours B\n||||||| base\nbase B\n=======\ntheirs B\n>>>>>>> theirs\ntail\n";
+        let f = dir.join("c.txt");
+        std::fs::write(&f, content).unwrap();
+        resolve_blocks_in_file(
+            f.to_str().unwrap(),
+            &[BlockChoice {
+                start_line: 2,
+                choice: "theirs".into(),
+            }],
+        )
+        .unwrap();
+        let out = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(
+            out,
+            "head\ntheirs A\n<<<<<<< ours\nours B\n||||||| base\nbase B\n=======\ntheirs B\n>>>>>>> theirs\ntail\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_auto_resolve_partial_keeps_remaining_conflict() {
+        use crate::conflict_engine::auto_resolve_file;
+        let dir = std::env::temp_dir().join(format!("codemgr_auto_partial_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "alpha\nbravo\ncharlie\n";
+        // 第 1 块：ours 段 = base 内容（且足够长，避免短行保护）→ 取传入；第 2 块：双方都改 → 人工
+        let working = "alpha\n<<<<<<< HEAD\nbravo\n=======\nBRAVO\n>>>>>>> r\n<<<<<<< HEAD\nXXXXX\n=======\nYYYYY\n>>>>>>> r\ncharlie\n";
+        let f = dir.join("p.txt");
+        std::fs::write(&f, working).unwrap();
+        let r = auto_resolve_file(f.to_str().unwrap(), working, Some(base));
+        assert_eq!(r.total_blocks, 2);
+        assert_eq!(r.resolved_blocks, 1);
+        assert!(r.skipped, "部分解决必须标记 skipped（文件仍处于冲突状态）");
+        assert!(r.skip_reason.contains("仍有 1 块"), "reason: {}", r.skip_reason);
+        let out = std::fs::read_to_string(&f).unwrap();
+        assert!(out.starts_with("alpha\nBRAVO\n"), "已解决块应写回：{out}");
+        assert!(
+            out.contains("<<<<<<< HEAD\nXXXXX\n=======\nYYYYY\n>>>>>>> r"),
+            "未解决块的原标记必须完整保留：{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

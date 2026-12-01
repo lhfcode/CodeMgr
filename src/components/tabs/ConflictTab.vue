@@ -93,7 +93,8 @@ async function autoResolveAll() {
     const blocks = results.reduce((s, r) => s + r.resolved_blocks, 0);
     window.$message?.success(`自动解决了 ${ok} 个文件中的 ${blocks} 个冲突块`);
     for (const r of results) {
-      if (r.resolved_blocks > 0) onResolved(r.file);
+      // 只有整份文件都被自动解决才计入“已解决”；部分解决的仍需人工
+      if (r.resolved_blocks > 0 && !r.skipped) onResolved(r.file);
     }
     projectStore.refreshStatus(props.project.path);
     emit("refreshed");
@@ -256,7 +257,12 @@ function openEditor() {
               {{ r.resolved_blocks }}/{{ r.total_blocks }} 块
             </n-tag>
           </div>
-          <div v-if="r.skipped" class="report-skip">跳过：{{ r.skip_reason }}</div>
+          <div v-if="r.skipped && r.resolved_blocks === 0" class="report-skip">
+            跳过：{{ r.skip_reason }}
+          </div>
+          <div v-else-if="r.skipped" class="report-skip">
+            部分完成：{{ r.skip_reason }}
+          </div>
           <div v-for="d in r.decisions" :key="d.start_line" class="report-decision">
             <n-tag size="tiny" :bordered="false" :type="d.choice === 'manual' ? 'warning' : 'info'">
               {{ d.choice === "manual" ? "人工" : d.choice === "ours" ? "取本地" : "取传入" }}

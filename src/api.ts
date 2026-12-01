@@ -57,9 +57,30 @@ export interface ConflictBlock {
   theirs: string[];
 }
 
+/** 双栏对比的一行：左右两侧按行对齐 */
+export interface CompareRow {
+  /** 本地候选文件中的 1-based 行号（null = 该侧无对应行） */
+  local: number | null;
+  /** 传入候选文件中的 1-based 行号（null = 该侧无对应行） */
+  remote: number | null;
+  /** 所属冲突块的 start_line（与 ConflictBlock.start_line 一致）；null = 两侧相同的上下文行 */
+  block: number | null;
+}
+
+/** 冲突文件的双栏对比数据（后端 build_compare 生成） */
+export interface ConflictCompare {
+  /** 本地候选全文（所有冲突块取本地） */
+  local: string[];
+  /** 传入候选全文（所有冲突块取传入） */
+  remote: string[];
+  /** 对齐后的行 */
+  rows: CompareRow[];
+}
+
 export interface ConflictFile {
   path: string;
   blocks: ConflictBlock[];
+  compare: ConflictCompare;
 }
 
 export interface BlockChoice {

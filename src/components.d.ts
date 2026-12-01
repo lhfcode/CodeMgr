@@ -56,6 +56,7 @@ declare module 'vue' {
     ProjectSidebar: typeof import('./components/ProjectSidebar.vue')['default']
     ScanDialog: typeof import('./components/ScanDialog.vue')['default']
     SettingsDialog: typeof import('./components/SettingsDialog.vue')['default']
+    SideBySideCompare: typeof import('./components/SideBySideCompare.vue')['default']
     StatusBadge: typeof import('./components/StatusBadge.vue')['default']
   }
 }
