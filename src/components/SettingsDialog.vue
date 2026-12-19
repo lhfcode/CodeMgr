@@ -6,7 +6,7 @@ import { onMounted, reactive, ref, watch } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { api, type AppSettings, type UpdateLogEntry } from "../api";
 import { useSettingsStore } from "../stores/settings";
-import { checkNewVersion } from "../version";
+import { checkNewVersion, displayVersion } from "../version";
 
 const settingsStore = useSettingsStore();
 const show = defineModel<boolean>("show", { default: false });
@@ -22,11 +22,13 @@ const form = reactive<AppSettings>({
 const saving = ref(false);
 const autoLog = ref<UpdateLogEntry[]>([]);
 
-function loadAutoLog() {
-  api
-    .getAutoLog()
-    .then((l) => (autoLog.value = l.slice(0, 10)))
-    .catch(() => {});
+const logError = ref("");
+const detecting = ref(false);
+let dialogGeneration = 0;
+const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+function logTime(iso: string) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "未知时间" : localTime.format(date);
 }
 
 // 关于与更新
@@ -39,7 +41,7 @@ const updateResult = ref<{ hasUpdate: boolean; latest: string; url: string } | n
 );
 
 onMounted(async () => {
-  appVersion.value = await getVersion();
+  appVersion.value = displayVersion(await getVersion());
   try {
     const info = await api.getDataInfo();
     dataPath.value = info.path;
@@ -47,12 +49,26 @@ onMounted(async () => {
   } catch {
     // 忽略
   }
-  loadAutoLog();
 });
 
-watch(show, (v) => {
-  if (v) Object.assign(form, JSON.parse(JSON.stringify(settingsStore.settings)));
-});
+watch(show, async (visible, _, onCleanup) => {
+  dialogGeneration++;
+  detecting.value = false;
+  checking.value = false;
+  updateResult.value = null;
+  if (!visible) return;
+  Object.assign(form, settingsStore.settings);
+  let current = true;
+  onCleanup(() => { current = false; });
+  autoLog.value = [];
+  logError.value = "";
+  try {
+    const rows = await api.getAutoLog();
+    if (current) autoLog.value = rows.slice(0, 10);
+  } catch (e) {
+    if (current) logError.value = String(e);
+  }
+}, { immediate: true });
 
 async function save() {
   saving.value = true;
@@ -67,33 +83,38 @@ async function save() {
   }
 }
 
-function detect() {
-  api
-    .detectTools()
-    .then((t) => {
-      if (t.svn_path && !form.svn_path) form.svn_path = t.svn_path;
-      if (t.vscode_path && !form.vscode_path) form.vscode_path = t.vscode_path;
-      window.$message?.success("已自动探测（未填写的项将被填充）");
-    })
-    .catch((e) => window.$message?.error(String(e)));
+async function detect() {
+  if (detecting.value) return;
+  const generation = dialogGeneration;
+  detecting.value = true;
+  try {
+    const tools = await api.detectTools();
+    if (!show.value || generation !== dialogGeneration) return;
+    if (tools.svn_path && !form.svn_path) form.svn_path = tools.svn_path;
+    if (tools.vscode_path && !form.vscode_path) form.vscode_path = tools.vscode_path;
+    window.$message?.info(tools.svn_path || tools.vscode_path ? "已重新探测，手动填写的路径保留不变" : "未找到工具，请手动填写路径");
+  } catch (e) {
+    if (generation === dialogGeneration) window.$message?.error(String(e));
+  } finally {
+    if (generation === dialogGeneration) detecting.value = false;
+  }
 }
 
 async function checkUpdate() {
+  if (checking.value || !show.value) return;
+  const session = dialogGeneration;
   checking.value = true;
+  updateResult.value = null;
   try {
     const r = await checkNewVersion();
-    if (!r) {
-      window.$message?.error("检查更新失败，请检查网络");
-      return;
-    }
+    if (!show.value || session !== dialogGeneration) return;
     updateResult.value = r;
-    if (r.hasUpdate) {
-      window.$message?.success(`发现新版本 v${r.latest}`);
-    } else {
-      window.$message?.info(`当前已是最新版本 v${r.current}`);
-    }
+    if (r.hasUpdate) window.$message?.success(`发现新版本 ${r.latest}`);
+    else window.$message?.info(`当前已是最新版本 ${r.current}`);
+  } catch (e) {
+    if (show.value && session === dialogGeneration) window.$message?.error(e instanceof Error ? e.message : String(e));
   } finally {
-    checking.value = false;
+    if (session === dialogGeneration) checking.value = false;
   }
 }
 
@@ -173,7 +194,7 @@ function openDownload() {
       <div class="about-section">
         <div class="about-row">
           <span class="about-label">当前版本</span>
-          <span>v{{ appVersion || "—" }}</span>
+          <span>{{ appVersion || "—" }}</span>
         </div>
         <div class="about-row">
           <span class="about-label">数据目录</span>
@@ -200,12 +221,13 @@ function openDownload() {
             </n-button>
           </n-space>
         </div>
+        <n-alert v-if="logError" type="error">无法读取更新记录：{{ logError }}</n-alert>
         <div v-if="autoLog.length > 0" class="about-row" style="align-items: flex-start">
-          <span class="about-label">最近自动拉取</span>
+          <span class="about-label">最近更新记录</span>
           <div class="auto-log">
             <div v-for="(l, i) in autoLog" :key="i" class="auto-log-line">
               <span :class="l.ok ? 'ok' : 'fail'">{{ l.ok ? "✓" : "✗" }}</span>
-              {{ l.project }} · {{ l.time.slice(11, 16) }}
+              {{ l.project }} · {{ logTime(l.time) }}
               <span v-if="l.has_conflict" style="color: #d03050">（冲突）</span>
             </div>
           </div>
@@ -214,7 +236,7 @@ function openDownload() {
 
       <template #footer>
         <n-space justify="space-between">
-          <n-button @click="detect">自动探测工具路径</n-button>
+          <n-button :loading="detecting" :disabled="detecting" @click="detect">重新探测工具路径</n-button>
           <n-space>
             <n-button @click="show = false">取消</n-button>
             <n-button type="primary" :loading="saving" @click="save">

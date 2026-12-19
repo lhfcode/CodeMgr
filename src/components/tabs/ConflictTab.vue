@@ -28,85 +28,111 @@ const selectedChange = computed(() =>
 );
 
 /** 本会话已解决（可撤销）的文件 */
-const resolvedFiles = ref<string[]>([]);
+const resolvedByProject = ref(new Map<string, string[]>());
+const resolvedFiles = computed(() => resolvedByProject.value.get(props.project.path) ?? []);
+const viewRevision = ref(0);
+function invalidate(path: string, files: string[]) {
+  if (props.project.path === path && selectedFile.value && files.includes(selectedFile.value)) {
+    viewRevision.value++;
+  }
+}
 /** 自动解决报告 */
 const autoReport = ref<AutoResolveFileResult[] | null>(null);
 const reportShow = ref(false);
 const autoRunning = ref(false);
 
+let autoGeneration = 0;
 watch(
   () => props.project.path,
   () => {
     selectedFile.value = null;
-    resolvedFiles.value = [];
+    autoRunning.value = false;
+    autoGeneration++;
+    reportShow.value = false;
     autoReport.value = null;
   },
 );
 
-async function onResolved(file?: string) {
-  projectStore.refreshStatus(props.project.path);
-  emit("refreshed");
-  if (file && !resolvedFiles.value.includes(file)) {
-    resolvedFiles.value.push(file);
-  }
+function recordResolved(path: string, file: string) {
+  const files = resolvedByProject.value.get(path) ?? [];
+  if (!files.includes(file)) resolvedByProject.value.set(path, [...files, file]);
 }
 
-async function unresolve(file: string) {
-  try {
-    await api.unresolveConflict(props.project.path, props.project.vcs, file);
-    resolvedFiles.value = resolvedFiles.value.filter((f) => f !== file);
-    projectStore.refreshStatus(props.project.path);
-    emit("refreshed");
-    window.$message?.info("已恢复冲突状态");
-  } catch (e) {
-    window.$message?.error(String(e));
-  }
+function refresh(path: string) {
+  void projectStore.refreshStatus(path);
+  if (props.project.path === path) emit("refreshed");
 }
 
-/** 逐个恢复本会话解决的冲突文件 */
+function onResolved(path: string, file: string) {
+  recordResolved(path, file);
+  invalidate(path, [file]);
+  refresh(path);
+}
+
 async function unresolveAll() {
-  for (const f of [...resolvedFiles.value]) {
-    await unresolve(f);
+  const { path, vcs } = props.project;
+  for (const file of [...resolvedFiles.value]) {
+    try {
+      await api.unresolveConflict(path, vcs, file);
+      resolvedByProject.value.set(path, (resolvedByProject.value.get(path) ?? []).filter(f => f !== file));
+      invalidate(path, [file]);
+      if (props.project.path === path) window.$message?.info("已恢复冲突状态");
+    } catch (e) {
+      if (props.project.path === path) window.$message?.error(String(e));
+    }
   }
+  refresh(path);
+}
+
+// 全部块已写入但标记失败：与“仅写入部分块”及“未写入”区分。
+function needsMark(r: AutoResolveFileResult) {
+  return r.skipped && r.total_blocks > 0 && r.resolved_blocks === r.total_blocks;
+}
+
+function openPendingFile(file: string) {
+  reportShow.value = false;
+  selectedFile.value = file;
+  invalidate(props.project.path, [file]);
 }
 
 /** 一键自动解决（对全部文本冲突文件） */
 async function autoResolveAll() {
+  if (autoRunning.value) return;
+  const token = ++autoGeneration;
+  const { path, vcs } = props.project;
   autoRunning.value = true;
   autoReport.value = null;
+  const files = textFiles.value.map((f) => f.path);
   try {
-    const textFiles = conflictFiles.value
-      .filter((f) => f.conflict_kind === "text")
-      .map((f) => f.path);
-    if (textFiles.length === 0) {
+    if (files.length === 0) {
       window.$message?.info("没有可自动解决的文本冲突");
       return;
     }
-    const results = await api.autoResolveConflicts(
-      props.project.path,
-      props.project.vcs,
-      textFiles,
-    );
+    const results = await api.autoResolveConflicts(path, vcs, files);
+    for (const r of results) {
+      if (r.resolved_blocks > 0 && !r.skipped) recordResolved(path, r.file);
+    }
+    if (token !== autoGeneration) return;
     autoReport.value = results;
     reportShow.value = true;
-    const ok = results.filter((r) => r.resolved_blocks > 0).length;
-    const blocks = results.reduce((s, r) => s + r.resolved_blocks, 0);
-    window.$message?.success(`自动解决了 ${ok} 个文件中的 ${blocks} 个冲突块`);
-    for (const r of results) {
-      // 只有整份文件都被自动解决才计入“已解决”；部分解决的仍需人工
-      if (r.resolved_blocks > 0 && !r.skipped) onResolved(r.file);
-    }
-    projectStore.refreshStatus(props.project.path);
-    emit("refreshed");
+    const marked = results.filter(r => !r.skipped && r.total_blocks > 0 && r.resolved_blocks === r.total_blocks).length;
+    const pending = results.filter(needsMark).length;
+    const summary = `已标记 ${marked} 个文件，已写入 ${results.reduce((n, r) => n + r.resolved_blocks, 0)} 个冲突块`;
+    if (pending) window.$message?.warning(summary + `；另有 ${pending} 个文件待标记`);
+    else window.$message?.info(summary);
   } catch (e) {
-    window.$message?.error(String(e));
+    if (token === autoGeneration) window.$message?.error(String(e));
   } finally {
-    autoRunning.value = false;
+    invalidate(path, files);
+    refresh(path);
+    if (token === autoGeneration) autoRunning.value = false;
   }
 }
 
 const kindLabel = (f: { conflict_kind: string; conflict_blocks: number | null }) => {
   switch (f.conflict_kind) {
+    case "property": return "SVN 属性冲突";
+    case "tree": return "SVN 树冲突";
     case "binary":
       return "二进制冲突";
     case "deleted":
@@ -127,29 +153,27 @@ const textFiles = computed(() =>
 );
 
 async function resolveManual(file: string, side: "ours" | "theirs") {
+  const { path, vcs } = props.project;
   const f = conflictFiles.value.find((x) => x.path === file);
   try {
     await api.resolveManualSide(
-      props.project.path,
-      props.project.vcs,
+      path,
+      vcs,
       file,
       side,
       f?.conflict_kind ?? "",
     );
-    onResolved(file);
+    onResolved(path, file);
   } catch (e) {
-    window.$message?.error(String(e));
+    if (props.project.path === path && selectedFile.value === file) window.$message?.error(String(e));
   }
 }
 
-function onResolvedRefresh() {
-  onResolved(selectedFile.value ?? undefined);
-}
-
-function openEditor() {
-  api
-    .openIn(props.project.path, "vscode")
-    .catch((e) => window.$message?.error(String(e)));
+function openEditor(file: string) {
+  const { path } = props.project;
+  api.openIn(path, "vscode", file).catch((e) => {
+    if (props.project.path === path && selectedFile.value === file) window.$message?.error(String(e));
+  });
 }
 </script>
 
@@ -174,7 +198,7 @@ function openEditor() {
             ⚡ 一键自动解决（{{ textFiles.length }} 个文本冲突）
           </n-button>
           <n-button
-            v-if="resolvedFiles.length > 0"
+            v-if="project.vcs === 'git' && resolvedFiles.length > 0"
             size="tiny"
             block
             @click="unresolveAll"
@@ -195,8 +219,11 @@ function openEditor() {
         </div>
       </div>
       <div class="viewer-col">
-        <!-- manual 冲突：快捷按钮 -->
-        <div v-if="selectedChange && selectedChange.conflict_kind !== 'text'" class="manual-view">
+        <!-- SVN 的属性和目录结构不能通过选择文件内容解决。 -->
+        <n-alert v-if="project.vcs === 'svn' && selectedChange && selectedChange.conflict_kind !== 'text'" type="warning">
+          {{ selectedChange.path }}：{{ kindLabel(selectedChange) }}。请在 SVN 客户端检查并解决，再刷新本页。
+        </n-alert>
+        <div v-else-if="selectedChange && selectedChange.conflict_kind !== 'text'" class="manual-view">
           <n-alert type="warning" :bordered="false" style="margin-bottom: 14px">
             这是一个<strong>{{ kindLabel(selectedChange) }}</strong>（无冲突标记），
             请选择保留一侧，或用编辑器手动处理：
@@ -217,17 +244,18 @@ function openEditor() {
             >
               保留传入（theirs）
             </n-button>
-            <n-button size="large" @click="openEditor">
+            <n-button size="large" @click="openEditor(selectedChange.path)">
               VS Code 手动处理
             </n-button>
           </n-space>
         </div>
         <!-- 文本冲突：块级解决视图 -->
         <ConflictViewer
-          v-else-if="selectedFile"
+          v-else-if="selectedChange"
           :project="project"
-          :file="selectedFile"
-          @resolved="onResolvedRefresh"
+          :file="selectedChange.path"
+          :revision="viewRevision"
+          :on-resolved="onResolved"
         />
         <n-empty
           v-else
@@ -252,12 +280,16 @@ function openEditor() {
             <n-tag
               size="small"
               round
-              :type="r.resolved_blocks > 0 ? 'success' : 'warning'"
+              :type="!r.skipped && r.resolved_blocks > 0 ? 'success' : 'warning'"
             >
               {{ r.resolved_blocks }}/{{ r.total_blocks }} 块
             </n-tag>
           </div>
-          <div v-if="r.skipped && r.resolved_blocks === 0" class="report-skip">
+          <div v-if="needsMark(r)" class="report-skip">
+            已写入，待标记：{{ r.skip_reason }}
+            <n-button size="tiny" @click="openPendingFile(r.file)">查看并重试标记</n-button>
+          </div>
+          <div v-else-if="r.skipped && r.resolved_blocks === 0" class="report-skip">
             跳过：{{ r.skip_reason }}
           </div>
           <div v-else-if="r.skipped" class="report-skip">

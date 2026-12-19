@@ -18,6 +18,7 @@ import { api, type Project } from "../api";
 import { useProjectStore } from "../stores/projects";
 import { useSettingsStore } from "../stores/settings";
 import { checkNewVersion } from "../version";
+import { createPoller } from "../polling";
 import ProjectSidebar from "./ProjectSidebar.vue";
 import StatusBadge from "./StatusBadge.vue";
 import ScanDialog from "./ScanDialog.vue";
@@ -46,24 +47,45 @@ const refreshing = ref(false);
 const siderCollapsed = ref(false);
 const paletteShow = ref(false);
 const dragOver = ref(false);
-let autoTimer: number | null = null;
-let autoUpdateTimer: number | null = null;
+const updating = ref(new Set<string>());
+const refreshPoll = createPoller(refreshAll, e => message.error(String(e)));
+const updatePoll = createPoller(runAutoPull, e => message.error(String(e)));
+let disposed = false;
+let updateCheckTimer: ReturnType<typeof setTimeout> | undefined;
 let unlistenDrag: (() => void) | null = null;
 
-onMounted(async () => {
-  await Promise.all([projectStore.load(), settingsStore.load()]);
-  await projectStore.refreshAll();
+const configReady = ref(false);
+const configLoading = ref(false);
+const configError = ref("");
+async function initialize() {
+  if (configLoading.value || configReady.value) return;
+  configLoading.value = true;
+  configError.value = "";
+  try {
+    await projectStore.load();
+    await settingsStore.load();
+    configReady.value = true;
+  } catch (e) {
+    configError.value = String(e);
+    return;
+  } finally {
+    configLoading.value = false;
+  }
+  if (disposed) return;
+  window.addEventListener("keydown", onPaletteHotkey);
+  void setupDragDrop();
   setupAutoRefresh();
   setupUpdateCheck();
   setupAutoPull();
-  setupDragDrop();
-  setupPaletteHotkey();
-});
+  await refreshAll();
+}
+onMounted(initialize);
 
 /** 拖拽文件夹批量添加仓库 */
 async function setupDragDrop() {
   try {
-    unlistenDrag = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+    const stop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+      if (disposed) return;
       if (event.payload.type === "over") {
         dragOver.value = true;
       } else if (event.payload.type === "drop") {
@@ -73,73 +95,59 @@ async function setupDragDrop() {
         dragOver.value = false;
       }
     });
+    if (disposed) stop(); else unlistenDrag = stop;
   } catch {
     // 拖拽监听不可用时忽略
   }
 }
 
 async function handleDropPaths(paths: string[]) {
-  let added = 0;
-  for (const p of paths) {
-    try {
-      const detected = await api.detectVcs(p);
-      if (!detected) continue;
-      // 用向上定位到的仓库根登记（拖入子目录/文件时路径才正确）
-      const name =
-        detected.root.split(/[\\/]/).filter(Boolean).pop() || detected.root;
-      const ok = await projectStore.addProject({
-        name,
-        path: detected.root,
-        vcs: detected.vcs as "git" | "svn",
-        group: "",
-        alias: "",
-        color: "",
-        auto_update: false,
-      });
-      if (ok) added++;
-    } catch {
-      // 单个失败不影响其余
+  if (!paths.length || disposed) return;
+  try {
+    const hits = await api.detectManyVcs(paths);
+    if (disposed) return;
+    const candidates: Project[] = [];
+    for (const hit of hits) {
+      if (!hit || (hit.vcs !== "git" && hit.vcs !== "svn")) continue;
+      const { root: path, vcs } = hit;
+      candidates.push({ path, vcs, name: path.split(/[\\/]/).filter(Boolean).pop() || path,
+        alias: "", color: "", group: "", auto_update: false });
     }
-  }
-  if (added > 0) {
-    message.success(`已添加 ${added} 个项目`);
-  } else {
-    message.warning("拖入的内容中没有发现 git / svn 仓库");
-  }
+    if (!candidates.length) { message.warning("拖入的内容中没有发现 Git 或 SVN 仓库"); return; }
+    const { added, duplicates } = await projectStore.addProjects(candidates);
+    if (disposed) return;
+    const skipped = paths.length - candidates.length;
+    const counts = [duplicates ? `重复 ${duplicates} 项` : "", skipped ? `未识别 ${skipped} 项` : ""].filter(Boolean).join("，");
+    if (added) message.success(`已添加 ${added} 个项目${counts ? `（${counts}）` : ""}`);
+    else message.info(`未新增项目（${counts}）`);
+  } catch (e) { if (!disposed) message.error(String(e)); }
 }
 
-/** 全局命令面板快捷键 Ctrl+P / Ctrl+K */
-function setupPaletteHotkey() {
-  window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "k")) {
-      e.preventDefault();
-      paletteShow.value = true;
-    }
-  });
+function onPaletteHotkey(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.repeat ||
+      (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input,textarea,select,[role="textbox"]')))) return;
+  if ((e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "k")) {
+    e.preventDefault();
+    paletteShow.value = true;
+  }
 }
 
 /** 定时自动拉取：仅对开启了「自动更新」的仓库执行 */
 function setupAutoPull() {
-  if (autoUpdateTimer) {
-    clearInterval(autoUpdateTimer);
-    autoUpdateTimer = null;
-  }
-  const mins = settingsStore.settings.auto_update_interval_mins;
-  if (mins > 0) {
-    autoUpdateTimer = window.setInterval(
-      () => void runAutoPull(),
-      mins * 60_000,
-    );
-  }
+  updatePoll(configReady.value && !disposed ? settingsStore.settings.auto_update_interval_mins * 60_000 : 0);
 }
 
 async function runAutoPull() {
   const targets = projectStore.projects.filter((p) => p.auto_update);
   if (targets.length === 0) return;
   for (const p of targets) {
+    if (disposed || !settingsStore.settings.auto_update_interval_mins) break;
+    if (updating.value.has(p.path) || !projectStore.projects.some(x => x.path === p.path && x.auto_update)) continue;
+    updating.value.add(p.path);
     try {
       const r = await api.pull(p.path, p.vcs);
-      api
+      if (r.record_warning) message.warning(`${p.name} 更新已完成，但更新时间未保存：${r.record_warning}`);
+      await api
         .appendAutoLog({
           time: new Date().toISOString(),
           kind: "auto",
@@ -149,12 +157,12 @@ async function runAutoPull() {
           has_conflict: r.has_conflict,
           summary: r.output.slice(0, 200),
         })
-        .catch(() => {});
+        .catch(e => message.warning(`${p.name} 的更新日志未保存：${String(e)}`));
       if (r.has_conflict) {
         message.warning(`${p.name} 自动拉取出现冲突，请手动处理`);
       }
     } catch (e) {
-      api
+      await api
         .appendAutoLog({
           time: new Date().toISOString(),
           kind: "auto",
@@ -164,36 +172,29 @@ async function runAutoPull() {
           has_conflict: false,
           summary: String(e).slice(0, 200),
         })
-        .catch(() => {});
+        .catch(e => message.warning(`${p.name} 的更新日志未保存：${String(e)}`));
+    } finally {
+      updating.value.delete(p.path);
+      await projectStore.refreshStatus(p.path);
     }
-    projectStore.refreshStatus(p.path);
   }
-  message.info(`定时自动拉取完成（${targets.length} 个仓库）`);
 }
 
 /** 启动后 5 秒静默检查一次更新（可在设置中关闭） */
 function setupUpdateCheck() {
   if (!settingsStore.settings.auto_check_update) return;
-  setTimeout(async () => {
-    const r = await checkNewVersion();
-    if (r?.hasUpdate) {
-      message.info(`发现新版本 v${r.latest}，可在「设置」中前往下载`);
+  updateCheckTimer = setTimeout(async () => {
+    try {
+      const r = await checkNewVersion();
+      if (!disposed && r.hasUpdate) message.info(`发现新版本 ${r.latest}，可在「设置」中前往下载`);
+    } catch {
+      // 启动检查静默失败；设置页的手动检查会显示具体错误。
     }
   }, 5000);
 }
 
 function setupAutoRefresh() {
-  if (autoTimer) {
-    clearInterval(autoTimer);
-    autoTimer = null;
-  }
-  const secs = settingsStore.settings.auto_refresh_secs;
-  if (secs > 0) {
-    autoTimer = window.setInterval(
-      () => projectStore.refreshAll(),
-      secs * 1000,
-    );
-  }
+  refreshPoll(configReady.value && !disposed ? settingsStore.settings.auto_refresh_secs * 1000 : 0);
 }
 
 // 设置变化后重建定时器
@@ -207,15 +208,18 @@ watch(
 );
 
 onUnmounted(() => {
-  if (autoTimer) clearInterval(autoTimer);
-  if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+  disposed = true;
+  window.removeEventListener("keydown", onPaletteHotkey);
+  clearTimeout(updateCheckTimer);
+  refreshPoll(0);
+  updatePoll(0);
   if (unlistenDrag) unlistenDrag();
 });
 
 async function refreshAll() {
+  if (refreshing.value) return;
   refreshing.value = true;
-  await projectStore.refreshAll();
-  refreshing.value = false;
+  try { await projectStore.refreshAll(); } finally { refreshing.value = false; }
 }
 
 const project = computed(() => projectStore.selectedProject);
@@ -242,14 +246,15 @@ function openDir() {
     .catch((e) => message.error(String(e)));
 }
 
-async function pullCurrent() {
-  const p = project.value;
-  if (!p) return;
+async function pullProject(p: Project, navigate = false) {
+  if (updating.value.has(p.path)) return;
+  updating.value.add(p.path);
   try {
     const r = await api.pull(p.path, p.vcs);
+    if (r.record_warning) message.warning(`${p.name} 更新已完成，但更新时间未保存：${r.record_warning}`);
     if (r.has_conflict) {
-      message.warning("更新完成，但出现冲突，请到冲突页处理");
-      activeTab.value = "conflict";
+      message.warning(`${p.name} 更新出现冲突，请到冲突页处理`);
+      if (navigate && project.value?.path === p.path) activeTab.value = "conflict";
     } else if (r.ok) {
       message.success("更新完成");
     } else {
@@ -258,28 +263,18 @@ async function pullCurrent() {
   } catch (e) {
     message.error(String(e));
   } finally {
-    projectStore.refreshStatus(p.path);
+    updating.value.delete(p.path);
+    void projectStore.refreshStatus(p.path);
   }
 }
 
 function startBatchUpdate() {
-  batchTargets.value = projectStore.projects.filter((p) =>
-    projectStore.checkedPaths.includes(p.path),
-  );
+  if (!projectStore.batchSelection.length) return;
+  batchTargets.value = [...projectStore.batchSelection];
   batchShow.value = true;
 }
 
-function onPullOne(p: Project) {
-  api
-    .pull(p.path, p.vcs)
-    .then((r) => {
-      if (r.has_conflict) message.warning(`${p.name} 更新出现冲突`);
-      else if (r.ok) message.success(`${p.name} 更新成功`);
-      else message.error(`${p.name} 更新失败`);
-    })
-    .catch((e) => message.error(String(e)))
-    .finally(() => projectStore.refreshStatus(p.path));
-}
+function onPullOne(p: Project) { void pullProject(p); }
 
 function gotoConflict() {
   activeTab.value = "conflict";
@@ -293,7 +288,15 @@ function paletteOpenProject(p: Project) {
 </script>
 
 <template>
-  <n-layout has-sider style="height: 100vh">
+  <div v-if="!configReady" style="padding: 24px">
+    <n-alert v-if="configError" type="error" title="无法加载配置，已暂停项目操作">
+      <p>{{ configError }}</p>
+      <p>请检查文件内容或访问权限，修复后重新读取。CodeMgr 不会用空清单覆盖原文件。</p>
+      <n-button @click="initialize">重新读取</n-button>
+    </n-alert>
+    <span v-else>正在读取配置…</span>
+  </div>
+  <n-layout v-else has-sider style="height: 100vh">
     <n-layout-sider
       bordered
       :width="288"
@@ -307,6 +310,7 @@ function paletteOpenProject(p: Project) {
       style="background: transparent"
     >
       <ProjectSidebar
+        @refresh-all="refreshAll"
         :collapsed="siderCollapsed"
         @open-add="addShow = true"
         @open-settings="settingsShow = true"
@@ -350,7 +354,7 @@ function paletteOpenProject(p: Project) {
                 <template #icon><n-icon :component="RefreshOutline" /></template>
                 刷新
               </n-button>
-              <n-button size="small" type="primary" @click="pullCurrent">
+              <n-button size="small" type="primary" :loading="updating.has(project.path)" @click="pullProject(project, true)">
                 <template #icon><n-icon :component="CloudDownloadOutline" /></template>
                 更新 ({{ project.vcs === "git" ? "pull" : "update" }})
               </n-button>
@@ -426,6 +430,7 @@ function paletteOpenProject(p: Project) {
     <div class="drag-hint">松开鼠标，批量添加仓库（自动向上定位仓库根）</div>
   </div>
 
+  <template v-if="configReady">
   <ScanDialog v-model:show="addShow" />
   <SettingsDialog v-model:show="settingsShow" />
   <BatchUpdateDialog v-model:show="batchShow" :projects="batchTargets" />
@@ -438,6 +443,7 @@ function paletteOpenProject(p: Project) {
     @pull-project="onPullOne"
     @open-project="paletteOpenProject"
   />
+  </template>
 </template>
 
 <style>

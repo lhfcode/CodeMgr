@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 渲染 unified diff 文本（或未跟踪文件全文），自绘高亮
+ * 渲染 unified diff 文本（或未跟踪文件前缀），自绘高亮
  */
 import { computed } from "vue";
 import type { DiffResult } from "../api";
@@ -14,69 +14,70 @@ interface DiffLine {
 
 const props = defineProps<{ diff: DiffResult | null }>();
 
-const lines = computed<DiffLine[]>(() => {
+const MAX_ROWS = 2000;
+const MAX_LINE_UNITS = 4096;
+const preview = computed(() => {
   const d = props.diff;
-  if (!d) return [];
-  if (d.untracked) {
-    const content = d.full_content ?? "";
-    const out: DiffLine[] = content
-      .split("\n")
-      .map((l) => ({ kind: "add" as const, text: l }));
-    if (out.length && out[out.length - 1].text === "") out.pop();
-    return out;
-  }
-
-  const out: DiffLine[] = [];
-  let oldNo = 0;
-  let newNo = 0;
-  for (const raw of d.text.split("\n")) {
-    if (
-      raw.startsWith("diff --git") ||
-      raw.startsWith("index ") ||
-      raw.startsWith("--- ") ||
-      raw.startsWith("+++ ") ||
-      raw.startsWith("\\ No newline")
-    ) {
-      if (raw.startsWith("diff --git")) {
-        out.push({ kind: "meta", text: raw });
-      }
+  const rows: DiffLine[] = [];
+  let rowsClipped = false;
+  let lineClipped = false;
+  const source = (d?.untracked ? d.full_content : d?.text) ?? "";
+  let oldNo = 0, newNo = 0, oldLeft = 0, newLeft = 0;
+  // Scan only the required prefix. split/map would allocate one entry per source line.
+  for (let pos = 0; pos < source.length;) {
+    const lf = source.indexOf("\n", pos);
+    let raw = source.slice(pos, lf < 0 ? source.length : lf);
+    pos = lf < 0 ? source.length : lf + 1;
+    if (raw.endsWith("\r")) raw = raw.slice(0, -1);
+    let row: DiffLine;
+    if (d?.untracked) {
+      row = { kind: "add", text: raw, newNo: ++newNo };
+    } else if (oldLeft > 0 && raw.startsWith("-")) {
+      --oldLeft;
+      row = { kind: "del", text: raw.slice(1), oldNo: oldNo++ };
+    } else if (newLeft > 0 && raw.startsWith("+")) {
+      --newLeft;
+      row = { kind: "add", text: raw.slice(1), newNo: newNo++ };
+    } else if (oldLeft > 0 && newLeft > 0 && raw.startsWith(" ")) {
+      --oldLeft; --newLeft;
+      row = { kind: "ctx", text: raw.slice(1), oldNo: oldNo++, newNo: newNo++ };
+    } else if (raw.startsWith("@@")) {
+      const m = raw.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      oldLeft = m ? Number(m[2] ?? 1) : 0;
+      newLeft = m ? Number(m[4] ?? 1) : 0;
+      if (m) { oldNo = Number(m[1]); newNo = Number(m[3]); }
+      row = { kind: "hunk", text: raw };
+    } else if (raw.startsWith("index ") || raw.startsWith("--- ") || raw.startsWith("+++ ")) {
       continue;
-    }
-    if (raw.startsWith("@@")) {
-      // @@ -a,b +c,d @@
-      const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (m) {
-        oldNo = parseInt(m[1], 10);
-        newNo = parseInt(m[2], 10);
-      }
-      out.push({ kind: "hunk", text: raw });
-      continue;
-    }
-    if (raw.startsWith("+")) {
-      out.push({ kind: "add", text: raw.slice(1), newNo: newNo++ });
-    } else if (raw.startsWith("-")) {
-      out.push({ kind: "del", text: raw.slice(1), oldNo: oldNo++ });
-    } else if (raw.startsWith(" ")) {
-      out.push({ kind: "ctx", text: raw.slice(1), oldNo: oldNo++, newNo: newNo++ });
-    } else if (raw === "") {
-      // 尾部空行
-      if (out.length) out.push({ kind: "ctx", text: "", oldNo: oldNo++, newNo: newNo++ });
     } else {
-      out.push({ kind: "warn", text: raw });
+      row = { kind: raw.startsWith("diff --git") ? "meta" : "warn", text: raw };
     }
+    if (rows.length === MAX_ROWS) { rowsClipped = true; break; }
+    if (row.text.length > MAX_LINE_UNITS) {
+      let n = MAX_LINE_UNITS;
+      const last = row.text.charCodeAt(n - 1);
+      if (last >= 0xd800 && last <= 0xdbff) --n;
+      row.text = row.text.slice(0, n) + "…";
+      lineClipped = true;
+    }
+    rows.push(row);
   }
-  return out;
+  return { rows, rowsClipped, lineClipped };
 });
-
-const hasContent = computed(() => lines.value.length > 0);
 </script>
 
 <template>
   <div class="diff-viewer">
-    <div v-if="!hasContent" class="diff-empty">无差异</div>
+    <div v-if="diff?.truncated || preview.rowsClipped || preview.lineClipped" class="diff-notice" role="status">
+      预览已截断。
+      <span v-if="diff?.truncated">仅预览前 256 KiB 范围内的内容。</span>
+      <span v-if="preview.rowsClipped">最多显示 {{ MAX_ROWS }} 行。</span>
+      <span v-if="preview.lineClipped">长行仅显示前 {{ MAX_LINE_UNITS }} 个 UTF-16 单元。</span>
+    </div>
+    <div v-if="!preview.rows.length" class="diff-empty">{{ !diff ? "暂无预览" : diff.truncated ? "预览范围内没有可展示行" : diff.untracked ? "空文件" : "无差异" }}</div>
     <div v-else class="diff-body">
       <div
-        v-for="(l, i) in lines"
+        v-for="(l, i) in preview.rows"
         :key="i"
         class="diff-line"
         :class="'k-' + l.kind"
@@ -102,6 +103,10 @@ const hasContent = computed(() => lines.value.length > 0);
   font-family: "Cascadia Code", Consolas, "Courier New", monospace;
   font-size: 12.5px;
   line-height: 1.55;
+}
+.diff-notice {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--n-border-color, #efeff5);
 }
 .diff-empty {
   padding: 16px;

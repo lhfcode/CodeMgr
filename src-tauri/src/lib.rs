@@ -1,10 +1,13 @@
+mod browser;
 mod commands;
 mod conflict_engine;
 mod models;
 mod paths;
 mod proc;
+mod repo_path;
 mod scan;
 mod store;
+mod update_records;
 mod vcs;
 
 #[cfg(test)]
@@ -26,10 +29,9 @@ pub fn run() {
         .setup(|app| {
             // 数据目录：便携版跟随 exe（exe\data），标准版在 %APPDATA%
             let dir = paths::data_root();
-            std::fs::create_dir_all(&dir).ok();
-            let settings: Settings = Store::new(dir.clone()).load_settings();
+            // 前端初始化时由 load_settings 从磁盘加载；错误可在窗口中提示、修复后重试。
             app.manage(Store::new(dir));
-            app.manage(Mutex::new(settings));
+            app.manage(Mutex::new(Settings::default()));
 
             // 系统托盘
             let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
@@ -89,19 +91,19 @@ pub fn run() {
             commands::load_settings,
             commands::save_settings,
             commands::detect_vcs,
+            commands::detect_many_vcs,
             commands::scan_repositories,
             commands::get_status,
             commands::get_diff,
             commands::get_log,
             commands::get_conflict,
-            commands::resolve_blocks,
-            commands::stage_files,
-            commands::unstage_files,
+            commands::resolve_and_mark,
+            commands::get_pending_mark,
+            commands::retry_mark_resolved,
             commands::commit,
             commands::push,
             commands::pull,
             commands::check_remote_svn,
-            commands::mark_resolved,
             commands::open_in,
             commands::detect_tools,
             commands::open_repo_home,

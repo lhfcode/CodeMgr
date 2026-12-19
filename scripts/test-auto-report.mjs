@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { compileScript, parse } from 'vue/compiler-sfc';
+import ts from 'typescript';
+import * as Vue from 'vue';
+const filename='ConflictTab.vue';
+const {descriptor}=parse(readFileSync(new URL('../src/components/tabs/'+filename,import.meta.url),'utf8'),{filename});
+const js=ts.transpileModule(compileScript(descriptor,{id:'tab'}).content,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+test('自动解决写完但未标记不计入可撤销成功，报告可回到同一个文件',async t=>{
+  const status={changes:['A','B','C'].map(path=>({path,conflict:true,conflict_kind:'text'}))};
+  const store={statuses:{repo:status},refreshStatus:()=>{}};
+  const results=[{file:'A',skipped:true,total_blocks:2,resolved_blocks:2},{file:'B',skipped:true,total_blocks:3,resolved_blocks:1},{file:'C',skipped:false,total_blocks:1,resolved_blocks:1}];
+  const api={autoResolveConflicts:async()=>results}; const warnings=[]; const previous=globalThis.window;
+  globalThis.window={$message:{warning:text=>warnings.push(text),error:assert.fail}};
+  t.after(()=>{if(previous===undefined)delete globalThis.window;else globalThis.window=previous;});
+  const ex={};new Function('exports','require',js)(ex,id=>id==='vue'?Vue:id.endsWith('/api')?{api}:id.endsWith('/projects')?{useProjectStore:()=>store}:{});
+  const scope=Vue.effectScope();t.after(()=>scope.stop());const s=scope.run(()=>ex.default.setup({project:{path:'repo',vcs:'git'}},{emit(){},expose(){}}));
+  await s.autoResolveAll();assert.match(warnings[0],/已标记 1 个文件.*1 个文件待标记/);
+  assert.deepEqual(s.resolvedFiles.value,['C']);assert.equal(s.needsMark(results[0]),true);assert.equal(s.needsMark(results[1]),false);
+  s.openPendingFile('A');assert.equal(s.selectedFile.value,'A');assert.equal(s.reportShow.value,false);
+});

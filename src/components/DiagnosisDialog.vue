@@ -11,21 +11,22 @@ const show = defineModel<boolean>("show", { default: false });
 const loading = ref(false);
 const result = ref<Diagnosis | null>(null);
 
-watch(show, (v) => {
-  if (v) run();
-});
-
-async function run() {
-  loading.value = true;
+const revision = ref(0);
+watch([show, () => props.project.path, () => props.project.vcs, revision], async ([visible, path, vcs], _, onCleanup) => {
+  let current = true;
+  onCleanup(() => { current = false; });
+  loading.value = visible;
   result.value = null;
+  if (!visible) return;
   try {
-    result.value = await api.diagnose(props.project.path, props.project.vcs);
+    const data = await api.diagnose(path, vcs);
+    if (current) result.value = data;
   } catch (e) {
-    window.$message?.error(String(e));
+    if (current) window.$message?.error(String(e));
   } finally {
-    loading.value = false;
+    if (current) loading.value = false;
   }
-}
+}, { immediate: true });
 </script>
 
 <template>
@@ -46,7 +47,7 @@ async function run() {
             <n-descriptions-item label="最近提交">
               {{ result.last_commit_date || "—" }}
             </n-descriptions-item>
-            <n-descriptions-item label="不活跃分支">
+            <n-descriptions-item v-if="project.vcs === 'git'" label="不活跃分支">
               <n-tag
                 size="small"
                 round
@@ -55,7 +56,7 @@ async function run() {
                 {{ result.inactive_branches.length }} 个（&gt;90 天）
               </n-tag>
             </n-descriptions-item>
-            <n-descriptions-item label="本地/远程重名分支">
+            <n-descriptions-item v-if="project.vcs === 'git'" label="本地/远程重名分支">
               <n-tag
                 size="small"
                 round
@@ -66,7 +67,10 @@ async function run() {
             </n-descriptions-item>
           </n-descriptions>
 
-          <template v-if="result.inactive_branches.length > 0">
+          <n-alert v-if="project.vcs === 'svn'" type="info" :bordered="false" style="margin-top: 16px">
+            SVN 仅检查仓库体积和最近提交；分支分析仅支持 Git。
+          </n-alert>
+          <template v-if="project.vcs === 'git' && result.inactive_branches.length > 0">
             <div class="section-title">不活跃本地分支（超过 90 天未提交）</div>
             <div v-for="b in result.inactive_branches" :key="b.name" class="diag-line">
               <span class="diag-name">{{ b.name }}</span>
@@ -74,7 +78,7 @@ async function run() {
             </div>
           </template>
 
-          <template v-if="result.duplicate_branches.length > 0">
+          <template v-if="project.vcs === 'git' && result.duplicate_branches.length > 0">
             <div class="section-title">本地与远程重名分支（本地与 origin/ 同名）</div>
             <div v-for="b in result.duplicate_branches" :key="b" class="diag-line">
               <span class="diag-name">{{ b }}</span>
@@ -83,7 +87,7 @@ async function run() {
 
           <n-empty
             v-if="
-              result.inactive_branches.length === 0 &&
+              project.vcs === 'git' && result.inactive_branches.length === 0 &&
               result.duplicate_branches.length === 0
             "
             description="分支状态良好，没有发现异常 🎉"
@@ -94,7 +98,7 @@ async function run() {
       </n-spin>
       <template #footer>
         <n-space justify="end">
-          <n-button @click="run">重新诊断</n-button>
+          <n-button :disabled="loading" @click="revision++">重新诊断</n-button>
           <n-button type="primary" @click="show = false">关闭</n-button>
         </n-space>
       </template>

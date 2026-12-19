@@ -34,6 +34,7 @@ export interface RepoStatus {
   error?: string | null;
   /** 上次拉取毫秒时间戳 */
   last_fetched: number | null;
+  last_fetched_error?: string | null;
 }
 
 export interface LogEntry {
@@ -48,6 +49,7 @@ export interface DiffResult {
   text: string;
   untracked: boolean;
   full_content?: string | null;
+  truncated: boolean;
 }
 
 export interface ConflictBlock {
@@ -79,6 +81,7 @@ export interface ConflictCompare {
 
 export interface ConflictFile {
   path: string;
+  snapshot: string;
   blocks: ConflictBlock[];
   compare: ConflictCompare;
 }
@@ -87,6 +90,11 @@ export interface BlockChoice {
   start_line: number;
   choice: "ours" | "theirs" | "both";
 }
+
+export type ResolveMarkResult =
+  | { status: "resolved" }
+  | { status: "written_stale"; message: string }
+  | { status: "mark_pending"; token: string; message: string };
 
 export interface AppSettings {
   svn_path: string | null;
@@ -101,6 +109,10 @@ export interface OpResult {
   ok: boolean;
   output: string;
   has_conflict: boolean;
+}
+
+export interface CommitResult extends OpResult {
+  commit_oid?: string | null;
 }
 
 export interface ScanHit {
@@ -170,6 +182,7 @@ export const api = {
   loadSettings: () => invoke<AppSettings>("load_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<void>("save_settings", { newSettings: settings }),
+  detectManyVcs: (paths: string[]) => invoke<(DetectedVcs | null)[]>("detect_many_vcs", { paths }),
   detectVcs: (path: string) => invoke<DetectedVcs | null>("detect_vcs", { path }),
   scanRepositories: (root: string, depth: number) =>
     invoke<ScanHit[]>("scan_repositories", { root, depth }),
@@ -181,24 +194,22 @@ export const api = {
     invoke<LogEntry[]>("get_log", { path, vcs, limit }),
   getConflict: (path: string, file: string) =>
     invoke<ConflictFile>("get_conflict", { path, file }),
-  resolveBlocks: (path: string, file: string, resolutions: BlockChoice[]) =>
-    invoke<void>("resolve_blocks", { path, file, resolutions }),
-  stageFiles: (path: string, vcs: string, files: string[]) =>
-    invoke<string>("stage_files", { path, vcs, files }),
-  unstageFiles: (path: string, vcs: string, files: string[]) =>
-    invoke<string>("unstage_files", { path, vcs, files }),
+  resolveAndMark: (path: string, vcs: Vcs, file: string, resolutions: BlockChoice[], snapshot: string) =>
+    invoke<ResolveMarkResult>("resolve_and_mark", { path, vcs, file, resolutions, snapshot }),
+  getPendingMark: (path: string, vcs: Vcs, file: string) =>
+    invoke<string | null>("get_pending_mark", { path, vcs, file }),
+  retryMarkResolved: (path: string, vcs: Vcs, file: string, token: string) =>
+    invoke<ResolveMarkResult>("retry_mark_resolved", { path, vcs, file, token }),
   commit: (path: string, vcs: string, message: string, files: string[]) =>
-    invoke<OpResult>("commit", { path, vcs, message, files }),
+    invoke<CommitResult>("commit", { path, vcs, message, files }),
   push: (path: string, vcs: string) =>
     invoke<OpResult>("push", { path, vcs }),
   pull: (path: string, vcs: string) =>
-    invoke<OpResult>("pull", { path, vcs }),
+    invoke<OpResult & { record_warning?: string | null }>("pull", { path, vcs }),
   checkRemoteSvn: (path: string) =>
     invoke<OpResult>("check_remote_svn", { path }),
-  markResolved: (path: string, vcs: string, files: string[]) =>
-    invoke<string>("mark_resolved", { path, vcs, files }),
-  openIn: (path: string, target: string) =>
-    invoke<void>("open_in", { path, target }),
+  openIn: (path: string, target: string, file?: string, line?: number) =>
+    invoke<void>("open_in", { path, target, file, line }),
   openRepoHome: (path: string, vcs: string) =>
     invoke<void>("open_repo_home", { path, vcs }),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
@@ -207,7 +218,7 @@ export const api = {
   detectTools: () => invoke<ToolsInfo>("detect_tools"),
   getDataInfo: () => invoke<DataInfo>("get_data_info"),
   predictPullConflicts: (path: string, vcs: string) =>
-    invoke<string[]>("predict_pull_conflicts", { path, vcs }),
+    invoke<string[] | null>("predict_pull_conflicts", { path, vcs }),
   autoResolveConflicts: (path: string, vcs: string, files: string[]) =>
     invoke<AutoResolveFileResult[]>("auto_resolve_conflicts", {
       path,
@@ -225,8 +236,8 @@ export const api = {
     invoke<string>("unresolve_conflict", { path, vcs, file }),
   diagnose: (path: string, vcs: string) =>
     invoke<Diagnosis>("diagnose", { path, vcs }),
-  undoLastCommit: (path: string, vcs: string) =>
-    invoke<string>("undo_last_commit", { path, vcs }),
+  undoLastCommit: (path: string, vcs: string, expectedHead: string) =>
+    invoke<string>("undo_last_commit", { path, vcs, expectedHead }),
   getAutoLog: () => invoke<UpdateLogEntry[]>("get_auto_log"),
   appendAutoLog: (entry: UpdateLogEntry) =>
     invoke<void>("append_auto_log", { entry }),

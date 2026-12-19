@@ -21,8 +21,9 @@ export const useSettingsStore = defineStore("settings", () => {
   }
 
   async function save(next: AppSettings) {
-    settings.value = next;
+    if (!loaded.value) throw new Error("设置尚未加载，不能保存");
     await api.saveSettings(next);
+    settings.value = next;
   }
 
   return { settings, loaded, load, save };

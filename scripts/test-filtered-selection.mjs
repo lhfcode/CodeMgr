@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { createPinia } from 'pinia';
+import ts from 'typescript';
+const source = readFileSync(new URL('../src/stores/projects.ts', import.meta.url), 'utf8');
+const js = ts.transpileModule(source, {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+const require = createRequire(import.meta.url);
+const exports = {};
+new Function('exports','require',js)(exports,id => id==='../api' ? {api:{}} : require(id));
+test('全选、半选、数量和执行目标都按当前搜索结果；隐藏勾选保留但不会执行',()=>{
+  const s=exports.useProjectStore(createPinia());
+  s.projects=['old1','old2','new1','new2'].map(path=>({path,name:path,alias:''}));
+  s.checkedPaths=['old1','old2'];s.search='new';
+  assert.deepEqual(s.batchSelection.map(p=>p.path),[]);assert.equal(s.allFilteredChecked,false);
+  s.checkedPaths.push('new1');assert.equal(s.someFilteredChecked,true);assert.equal(s.allFilteredChecked,false);
+  s.toggleFilteredSelection(true);assert.deepEqual(s.batchSelection.map(p=>p.path),['new1','new2']);assert.equal(s.allFilteredChecked,true);
+  s.toggleFilteredSelection(false);assert.deepEqual(s.checkedPaths,['old1','old2']);assert.equal(s.someFilteredChecked,false);
+  s.search='missing';s.toggleFilteredSelection(true);assert.equal(s.allFilteredChecked,false);assert.equal(s.batchSelection.length,0);
+  s.search='';assert.deepEqual(s.batchSelection.map(p=>p.path),['old1','old2']);
+});

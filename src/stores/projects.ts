@@ -2,6 +2,16 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { api, type Project, type RepoStatus } from "../api";
 
+/** 只用于登记去重；保留 UNC 前缀及盘符根，绝不改写展示/调用 VCS 的路径。 */
+export function projectPathKey(path: string): string {
+  const folded = path.replace(/\\/g, "/").toLowerCase();
+  const prefix = folded.startsWith("//") ? "//" : folded.startsWith("/") ? "/" : "";
+  const body = folded.slice(prefix.length).split("/").filter(Boolean).join("/");
+  // C: 是盘符相对路径，与 C:/ 不同。
+  if (!prefix && /^[a-z]:\/+$/.test(folded)) return body + "/";
+  return prefix + body;
+}
+
 export const useProjectStore = defineStore("projects", () => {
   const projects = ref<Project[]>([]);
   const statuses = ref<Record<string, RepoStatus>>({});
@@ -34,6 +44,22 @@ export const useProjectStore = defineStore("projects", () => {
     );
   });
 
+  // 隐藏的勾选在取消搜索后恢复，但从当前搜索发起的更新不能包含它们。
+  const batchSelection = computed(() => {
+    const checked = new Set(checkedPaths.value);
+    return filteredProjects.value.filter(p => checked.has(p.path));
+  });
+  const allFilteredChecked = computed(() => filteredProjects.value.length > 0 &&
+    batchSelection.value.length === filteredProjects.value.length);
+  const someFilteredChecked = computed(() => batchSelection.value.length > 0 && !allFilteredChecked.value);
+  function toggleFilteredSelection(checked: boolean) {
+    const next = new Set(checkedPaths.value);
+    for (const p of filteredProjects.value) {
+      if (checked) next.add(p.path); else next.delete(p.path);
+    }
+    checkedPaths.value = [...next];
+  }
+
   /** 分组映射：组名 -> 项目列表（空分组名为"默认分组"） */
   const groups = computed(() => {
     const map = new Map<string, Project[]>();
@@ -45,59 +71,91 @@ export const useProjectStore = defineStore("projects", () => {
     return map;
   });
 
+  // 每个路径、每类读取各有独立令牌；显式刷新始终发起新读取，不复用写操作前的结果。
+  const statusRequests = new Map<string, symbol>();
+  const remoteRequests = new Map<string, symbol>();
+
+  function publishProjects(next: Project[]) {
+    const members = new Map(next.map(p => [p.path, p.vcs]));
+    for (const p of projects.value) {
+      if (members.get(p.path) === p.vcs) continue;
+      statusRequests.delete(p.path);
+      remoteRequests.delete(p.path);
+      delete statuses.value[p.path];
+      delete remoteUrls.value[p.path];
+    }
+    if (selectedPath.value !== null && !members.has(selectedPath.value)) selectedPath.value = null;
+    checkedPaths.value = checkedPaths.value.filter(path => members.has(path));
+    projects.value = next;
+  }
+
   async function load() {
-    projects.value = await api.loadProjects();
+    publishProjects(await api.loadProjects());
     loaded.value = true;
   }
 
-  async function persist() {
-    await api.saveProjects(projects.value);
+  // 在队列内从最新已保存状态派生下一版。写入失败时不发布到界面，也不阻塞后续重试。
+  let saves = Promise.resolve();
+  function changeProjects(change: (current: Project[]) => Project[] | null) {
+    const result = saves.then(async () => {
+      if (!loaded.value) throw new Error("项目清单尚未加载，不能保存");
+      const next = change(projects.value);
+      if (!next) return false;
+      await api.saveProjects(next);
+      publishProjects(next);
+      return true;
+    });
+    saves = result.then(() => {}, () => {});
+    return result;
   }
 
-  async function addProject(p: Project) {
-    if (projects.value.some((x) => x.path === p.path)) return false;
-    projects.value.push(p);
-    await persist();
-    refreshStatus(p.path);
-    loadRemoteUrl(p.path);
-    return true;
+  async function addProjects(candidates: Project[]): Promise<{ added: number; duplicates: number }> {
+    const batch = candidates.map(p => ({ ...p }));
+    const added: Project[] = [];
+    await changeProjects(list => {
+      const seen = new Set(list.map(p => projectPathKey(p.path)));
+      for (const p of batch) {
+        const key = projectPathKey(p.path);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        added.push(p);
+      }
+      return added.length ? [...list, ...added] : null;
+    });
+    for (const p of added) {
+      void refreshStatus(p.path);
+      void loadRemoteUrl(p.path);
+    }
+    return { added: added.length, duplicates: batch.length - added.length };
+  }
+
+  async function addProject(p: Project): Promise<boolean> {
+    return (await addProjects([p])).added === 1;
   }
 
   async function removeProject(path: string) {
-    projects.value = projects.value.filter((p) => p.path !== path);
-    delete statuses.value[path];
-    if (selectedPath.value === path) selectedPath.value = null;
-    checkedPaths.value = checkedPaths.value.filter((c) => c !== path);
-    await persist();
+    await changeProjects(list => list.filter(p => p.path !== path));
   }
 
-  async function setGroup(path: string, group: string) {
-    const p = projects.value.find((x) => x.path === path);
-    if (p) {
-      p.group = group;
-      await persist();
-    }
+  function setGroup(path: string, group: string) {
+    return setMeta(path, { group });
   }
 
-  /** 设置别名 / 颜色标记 */
-  async function setMeta(
-    path: string,
-    patch: Partial<Pick<Project, "alias" | "color" | "auto_update">>,
-  ) {
-    const p = projects.value.find((x) => x.path === path);
-    if (p) {
-      Object.assign(p, patch);
-      await persist();
-    }
+  function setMeta(path: string, patch: Partial<Pick<Project, "alias" | "group" | "color" | "auto_update">>) {
+    return changeProjects(list => list.some(p => p.path === path)
+      ? list.map(p => p.path === path ? { ...p, ...patch } : p) : null);
   }
 
   async function refreshStatus(path: string) {
     const p = projects.value.find((x) => x.path === path);
     if (!p) return;
+    const request = Symbol();
+    statusRequests.set(path, request);
+    let status: RepoStatus;
     try {
-      statuses.value[path] = await api.getStatus(p.path, p.vcs);
+      status = await api.getStatus(path, p.vcs);
     } catch (e) {
-      statuses.value[path] = {
+      status = {
         vcs: p.vcs,
         branch: "",
         ahead: 0,
@@ -109,6 +167,9 @@ export const useProjectStore = defineStore("projects", () => {
         last_fetched: null,
       };
     }
+    if (statusRequests.get(path) !== request) return;
+    statusRequests.delete(path);
+    statuses.value[path] = status;
   }
 
   async function refreshAll() {
@@ -119,14 +180,20 @@ export const useProjectStore = defineStore("projects", () => {
   async function loadRemoteUrl(path: string) {
     const p = projects.value.find((x) => x.path === path);
     if (!p || remoteUrls.value[path]) return;
+    const request = Symbol();
+    remoteRequests.set(path, request);
     try {
-      remoteUrls.value[path] = await api.getRemoteUrl(p.path, p.vcs);
+      const url = await api.getRemoteUrl(path, p.vcs);
+      if (remoteRequests.get(path) === request) remoteUrls.value[path] = url;
     } catch {
       // 无远程地址等情况：不展示
+    } finally {
+      if (remoteRequests.get(path) === request) remoteRequests.delete(path);
     }
   }
 
   function select(path: string | null) {
+    if (path !== null && !projects.value.some(p => p.path === path)) return;
     selectedPath.value = path;
     if (path && !batchMode.value) {
       // 确保所选项目状态新鲜
@@ -146,11 +213,12 @@ export const useProjectStore = defineStore("projects", () => {
     checkedPaths,
     loaded,
     filteredProjects,
+    batchSelection, allFilteredChecked, someFilteredChecked, toggleFilteredSelection,
     groups,
     displayName,
     load,
-    persist,
     addProject,
+    addProjects,
     removeProject,
     setGroup,
     setMeta,

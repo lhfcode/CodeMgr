@@ -1,6 +1,9 @@
 # ZCode session files
 .zcode/
 
+# Local code review reports (ocr review output)
+.review/
+
 # Logs
 logs
 *.log
@@ -25,4 +28,3 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-a.txt

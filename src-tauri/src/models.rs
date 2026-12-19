@@ -54,6 +54,7 @@ pub struct RepoStatus {
     /// 上次成功拉取/更新的毫秒时间戳（null = 无记录）
     #[serde(default)]
     pub last_fetched: Option<i64>,
+    pub last_fetched_error: Option<String>,
 }
 
 /// 提交历史条目
@@ -71,9 +72,11 @@ pub struct DiffResult {
     pub file: String,
     /// unified diff 文本；untracked 时为空
     pub text: String,
-    /// 未跟踪文件：全文内容按新增展示
+    /// 未跟踪文件：有限预览按新增展示
     pub untracked: bool,
     pub full_content: Option<String>,
+    /// 源文件前缀或命令输出被截断，并非完整差异。
+    pub truncated: bool,
 }
 
 /// 一个冲突块
@@ -94,6 +97,8 @@ pub struct ConflictFile {
     pub blocks: Vec<ConflictBlock>,
     /// 双栏对比数据（左=本地候选，右=传入候选）
     pub compare: ConflictCompare,
+    /// 打开预览时的原始文本，保留换行与末尾字节。
+    pub snapshot: String,
 }
 
 /// 双栏对比的一行：左右两侧按行对齐
@@ -181,6 +186,21 @@ pub struct OpResult {
     pub output: String,
     /// 更新/提交后是否出现冲突
     pub has_conflict: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PullResult {
+    #[serde(flatten)]
+    pub operation: OpResult,
+    pub record_warning: Option<String>,
+}
+
+/// 仅在 Git 提交成功后返回实际生成的提交 ID，用于精确撤销。
+#[derive(Debug, Serialize)]
+pub struct CommitResult {
+    #[serde(flatten)]
+    pub operation: OpResult,
+    pub commit_oid: Option<String>,
 }
 
 /// 工具自动探测结果

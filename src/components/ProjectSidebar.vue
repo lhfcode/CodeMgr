@@ -32,6 +32,7 @@ const emit = defineEmits<{
   openAdd: [];
   openSettings: [];
   openPalette: [];
+  refreshAll: [];
   batchUpdate: [];
   pullProject: [p: Project];
 }>();
@@ -157,12 +158,13 @@ function onMenuSelect(key: string) {
       colorPickPath.value = p.path;
       colorPickShow.value = true;
       break;
-    case "autoUpdate":
-      projectStore.setMeta(p.path, { auto_update: !p.auto_update });
-      window.$message?.success(
-        p.auto_update ? "已关闭自动更新" : "已开启自动更新（按设置页的间隔定时拉取）",
-      );
+    case "autoUpdate": {
+      const enabled = !p.auto_update;
+      projectStore.setMeta(p.path, { auto_update: enabled })
+        .then(saved => { if (saved) window.$message?.success(enabled ? "已开启自动更新（按设置页的间隔定时拉取）" : "已关闭自动更新"); })
+        .catch(e => window.$message?.error(String(e)));
       break;
+    }
     case "group":
       groupEditPath.value = p.path;
       groupEditValue.value = p.group || null;
@@ -176,45 +178,41 @@ function onMenuSelect(key: string) {
 }
 
 async function saveAlias() {
-  await projectStore.setMeta(aliasEditPath.value, {
-    alias: aliasEditValue.value.trim(),
-  });
-  aliasEditShow.value = false;
-  window.$message?.success("别名已更新");
+  try {
+    await projectStore.setMeta(aliasEditPath.value, {
+      alias: aliasEditValue.value.trim(),
+    });
+    aliasEditShow.value = false;
+    window.$message?.success("别名已更新");
+  } catch (e) { window.$message?.error(String(e)); }
 }
 
 async function pickColor(color: string) {
-  await projectStore.setMeta(colorPickPath.value, { color });
-  colorPickShow.value = false;
+  try {
+    await projectStore.setMeta(colorPickPath.value, { color });
+    colorPickShow.value = false;
+  } catch (e) { window.$message?.error(String(e)); }
 }
 
 async function saveGroup() {
-  await projectStore.setGroup(
-    groupEditPath.value,
-    (groupEditValue.value ?? "").trim(),
-  );
-  groupEditShow.value = false;
-  window.$message?.success("分组已更新");
+  try {
+    await projectStore.setGroup(
+      groupEditPath.value,
+      (groupEditValue.value ?? "").trim(),
+    );
+    groupEditShow.value = false;
+    window.$message?.success("分组已更新");
+  } catch (e) { window.$message?.error(String(e)); }
 }
 
 async function doRemove() {
-  if (removeTarget.value) {
-    await projectStore.removeProject(removeTarget.value.path);
-    removeTarget.value = null;
-  }
-  removeConfirmShow.value = false;
-}
-
-const checkedAll = computed(
-  () =>
-    projectStore.filteredProjects.length > 0 &&
-    projectStore.checkedPaths.length === projectStore.filteredProjects.length,
-);
-
-function toggleCheckAll(v: boolean) {
-  projectStore.checkedPaths = v
-    ? projectStore.filteredProjects.map((p) => p.path)
-    : [];
+  try {
+    if (removeTarget.value) {
+      await projectStore.removeProject(removeTarget.value.path);
+      removeTarget.value = null;
+    }
+    removeConfirmShow.value = false;
+  } catch (e) { window.$message?.error(String(e)); }
 }
 
 /** 分组展开状态（缺省为展开；自渲染以保证分组变化时列表即时刷新） */
@@ -251,7 +249,7 @@ function toggleGroup(group: string) {
         circle
         size="small"
         title="刷新全部状态"
-        @click="projectStore.refreshAll()"
+        @click="emit('refreshAll')"
       >
         <template #icon><n-icon :component="RefreshOutline" /></template>
       </n-button>
@@ -287,11 +285,11 @@ function toggleGroup(group: string) {
 
     <n-space vertical size="small" align="center">
       <n-button
-        v-if="projectStore.batchMode && projectStore.checkedPaths.length > 0"
+        v-if="projectStore.batchMode && projectStore.batchSelection.length > 0"
         type="primary"
         circle
         size="small"
-        :title="`更新所选（${projectStore.checkedPaths.length}）`"
+        :title="`更新所选（${projectStore.batchSelection.length}）`"
         @click="emit('batchUpdate')"
       >
         <template #icon><n-icon :component="CloudDownloadOutline" /></template>
@@ -375,12 +373,13 @@ function toggleGroup(group: string) {
         <n-checkbox
           v-if="projectStore.batchMode"
           size="small"
-          :checked="checkedAll"
-          @update:checked="toggleCheckAll"
+          :checked="projectStore.allFilteredChecked"
+          :indeterminate="projectStore.someFilteredChecked"
+          @update:checked="projectStore.toggleFilteredSelection"
         >
-          全选
+          全选当前结果
         </n-checkbox>
-        <n-button quaternary circle size="small" title="刷新全部状态" @click="projectStore.refreshAll()">
+        <n-button quaternary circle size="small" title="刷新全部状态" @click="emit('refreshAll')">
           <template #icon><n-icon :component="RefreshOutline" /></template>
         </n-button>
       </n-space>
@@ -470,10 +469,10 @@ function toggleGroup(group: string) {
           v-if="projectStore.batchMode"
           type="primary"
           block
-          :disabled="projectStore.checkedPaths.length === 0"
+          :disabled="projectStore.batchSelection.length === 0"
           @click="emit('batchUpdate')"
         >
-          更新所选（{{ projectStore.checkedPaths.length }}）
+          更新所选（{{ projectStore.batchSelection.length }}）
         </n-button>
         <n-button v-else type="primary" block @click="emit('openAdd')">
           添加项目

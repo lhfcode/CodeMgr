@@ -44,13 +44,9 @@ function fuzzyScore(text: string, q: string): number | null {
   for (const ch of s) {
     const idx = t.indexOf(ch, ti);
     if (idx === -1) return null;
-    if (idx === ti) streak++;
-    else {
-      streak = 1;
-      score += 1;
-    }
+    streak = idx === ti ? streak + 1 : 1;
     score += 1 + streak * 0.5;
-    ti = idx + 1;
+    ti = idx + ch.length;
   }
   return score;
 }
@@ -77,7 +73,7 @@ const items = computed<PaletteItem[]>(() => {
     });
   }
   const actions: Array<[string, string, string, () => void]> = [
-    ["更新全部仓库", "refresh update 全部 更新", "并行刷新所有项目状态并拉取最新代码", () => emit("refreshAll")],
+    ["刷新全部仓库状态", "refresh update 全部 更新", "读取所有项目的工作区状态，不拉取代码", () => emit("refreshAll")],
     ["添加项目 / 扫描目录", "add scan 添加 扫描 新建", "手动添加或批量扫描仓库", () => emit("openAdd")],
     ["打开设置", "settings 设置 配置 工具", "工具路径、自动刷新、更新检查", () => emit("openSettings")],
     ["批量更新模式", "batch 批量 多选", "切换到批量模式勾选多个仓库", () => {
@@ -124,6 +120,7 @@ watch(show, (v) => {
 });
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || (e.key === "Enter" && e.repeat)) return;
   if (e.key === "ArrowDown") {
     e.preventDefault();
     activeIndex.value = Math.min(activeIndex.value + 1, filtered.value.length - 1);
@@ -150,7 +147,6 @@ function onKeydown(e: KeyboardEvent) {
         placeholder="搜索仓库或动作…（↑↓ 选择，Enter 执行，Esc 关闭）"
         :bordered="false"
         size="large"
-        @keydown="onKeydown"
       />
       <n-divider style="margin: 0" />
       <div class="palette-list">

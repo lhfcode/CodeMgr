@@ -5,12 +5,17 @@
  * - 逐块视图：只列出冲突块，紧凑处理多处小冲突
  * 两种视图共享同一份 choices，切换不丢选择
  */
-import { computed, reactive, ref, watch } from "vue";
-import { api, type BlockChoice, type ConflictFile, type Project } from "../api";
+import { computed, reactive, ref, watch, onScopeDispose } from "vue";
+import { api, type BlockChoice, type ConflictFile, type Project, type ResolveMarkResult } from "../api";
 import SideBySideCompare from "./SideBySideCompare.vue";
 
-const props = defineProps<{ project: Project; file: string }>();
-const emit = defineEmits<{ resolved: [] }>();
+// 切到非文本冲突可能卸载本组件；使用回调确保已完成的写入仍通知原项目。
+const props = defineProps<{
+  project: Project;
+  file: string;
+  revision?: number;
+  onResolved: (path: string, file: string) => void;
+}>();
 
 type ViewMode = "compare" | "blocks";
 const VIEW_PREF_KEY = "codemgr.conflict-view-mode";
@@ -25,14 +30,7 @@ function loadViewMode(): ViewMode {
   return "compare";
 }
 
-const viewMode = ref<ViewMode>(loadViewMode());
-watch(viewMode, (v) => {
-  try {
-    localStorage.setItem(VIEW_PREF_KEY, v);
-  } catch {
-    // 忽略持久化失败
-  }
-});
+const preferredMode = ref<ViewMode>(loadViewMode());
 
 const conflict = ref<ConflictFile | null>(null);
 const loading = ref(false);
@@ -41,79 +39,159 @@ const message = ref<{ type: "success" | "error" | "info"; text: string } | null>
 );
 
 // 每个冲突块的选择：start_line -> "ours"|"theirs"|"both"
-const choices = reactive<Record<number, string>>({});
+type Choice = BlockChoice["choice"];
+type Choices = Partial<Record<number, Choice>>;
+const choices = reactive<Choices>({});
+const pendingMark = ref<string | null>(null);
 
-async function load() {
+const resolving = ref(false);
+let generation = 0;
+onScopeDispose(() => { generation++; });
+
+// 连续刷新时上一请求尚未返回，仍须保留上一次已展示快照的选择。
+let saved: { snapshot: string; choices: Choices } | null = null;
+async function load(preserveChoices = false) {
+  if (!preserveChoices) saved = null;
+  else if (conflict.value) saved = { snapshot: conflict.value.snapshot, choices: { ...choices } };
+  const previous = saved;
+  const token = ++generation;
+  const { path, vcs } = props.project;
+  const file = props.file;
+  pendingMark.value = null;
   loading.value = true;
+  resolving.value = false;
+  conflict.value = null;
   message.value = null;
+  for (const k of Object.keys(choices)) delete choices[Number(k)];
   try {
-    conflict.value = await api.getConflict(props.project.path, props.file);
-    for (const k of Object.keys(choices)) delete choices[Number(k)];
-    for (const b of conflict.value.blocks) choices[b.start_line] = "ours";
-    // 旧后端无 compare 数据时退回逐块视图
-    if (!conflict.value.compare?.rows?.length) viewMode.value = "blocks";
+    const data = await api.getConflict(path, file);
+    if (token !== generation) return;
+    if (typeof data.snapshot !== "string" || data.path !== file || !Array.isArray(data.blocks)) {
+      throw new Error("冲突数据不完整");
+    }
+    // 仅在无冲突块时查询；回到曾写入的文件（包括自动解决）仍可单独重试标记。
+    if (!data.blocks.length) {
+      const receipt = await api.getPendingMark(path, vcs, file);
+      if (token !== generation) return;
+      pendingMark.value = receipt;
+    }
+    saved = null;
+    conflict.value = data;
+    if (previous?.snapshot === data.snapshot) Object.assign(choices, previous.choices);
   } catch (e) {
-    conflict.value = { path: props.file, blocks: [], compare: { local: [], remote: [], rows: [] } };
-    message.value = { type: "error", text: String(e) };
+    if (token === generation) message.value = { type: "error", text: `${String(e)}（请刷新冲突视图后重试）` };
   } finally {
-    loading.value = false;
+    if (token === generation) loading.value = false;
   }
 }
 
 watch(
-  () => [props.project.path, props.file],
+  () => [props.project.path, props.project.vcs, props.file],
   () => load(),
-  { immediate: true },
+  { immediate: true, flush: "sync" },
 );
+
+// 本页操作完成后重新读取；相同快照保留人工选择。写入中由写入结果接管。
+watch(() => props.revision, () => {
+  if (!resolving.value) void load(true);
+});
 
 const blockCount = computed(() => conflict.value?.blocks.length ?? 0);
 const compareAvailable = computed(
   () => (conflict.value?.compare?.rows.length ?? 0) > 0,
 );
-const allChosen = computed(
-  () => conflict.value?.blocks.every((b) => choices[b.start_line]) ?? false,
-);
+// 当前文件缺少对齐行时仅回退显示，不覆盖用户上次主动选择的默认视图。
+const viewMode = computed<ViewMode>({
+  get: () => compareAvailable.value ? preferredMode.value : "blocks",
+  set: (mode) => {
+    if (!compareAvailable.value || preferredMode.value === mode) return;
+    preferredMode.value = mode;
+    try { localStorage.setItem(VIEW_PREF_KEY, mode); } catch { /* 存储不可用仍可在当前会话切换 */ }
+  },
+});
+const chosenCount = computed(() => conflict.value?.blocks.filter(b => choices[b.start_line]).length ?? 0);
+const allChosen = computed(() => blockCount.value > 0 && chosenCount.value === blockCount.value);
 
-function setAll(v: string) {
+function setAll(v: Choice) {
+  if (resolving.value) return;
   for (const b of conflict.value?.blocks ?? []) choices[b.start_line] = v;
 }
 
 /** 双栏视图里点选保留侧 */
-function onChoose(startLine: number, value: string) {
+function onChoose(startLine: number, value: Choice) {
+  if (resolving.value) return;
   choices[startLine] = value;
 }
 
-const resolving = ref(false);
-
 async function resolveAndMark() {
-  if (!conflict.value) return;
+  const data = conflict.value;
+  if (!data || loading.value || resolving.value || !allChosen.value) return;
+  const { path, vcs } = props.project;
+  const file = props.file;
+  const resolutions: BlockChoice[] = data.blocks.map(b => ({
+    start_line: b.start_line,
+    choice: choices[b.start_line]!,
+  }));
+  await finishMark(() => api.resolveAndMark(path, vcs, file, resolutions, data.snapshot), false);
+}
+
+async function retryMark() {
+  const receipt = pendingMark.value;
+  if (!receipt || loading.value || resolving.value) return;
+  const { path, vcs } = props.project;
+  const file = props.file;
+  await finishMark(() => api.retryMarkResolved(path, vcs, file, receipt), true);
+}
+
+async function finishMark(operation: () => Promise<ResolveMarkResult>, retry: boolean) {
+  const token = generation;
+  const { path } = props.project;
+  const { file, onResolved } = props;
   resolving.value = true;
   message.value = null;
   try {
-    const resolutions: BlockChoice[] = conflict.value.blocks.map((b) => ({
-      start_line: b.start_line,
-      choice: (choices[b.start_line] as BlockChoice["choice"]) || "ours",
-    }));
-    await api.resolveBlocks(props.project.path, props.file, resolutions);
-    await api.markResolved(
-      props.project.path,
-      props.project.vcs,
-      [props.file],
-    );
-    message.value = { type: "success", text: "已解决并标记" };
-    emit("resolved");
+    const result = await operation();
+    if (result.status === "mark_pending") {
+      if (token === generation) {
+        conflict.value = null;
+        pendingMark.value = result.token;
+        message.value = { type: "error", text: "标记失败：" + result.message };
+      }
+      return;
+    }
+    if (result.status === "written_stale") {
+      if (token === generation) {
+        conflict.value = null;
+        pendingMark.value = null;
+        message.value = { type: "error", text: "文件内容已写入，但状态已变化：" + result.message + "；请刷新并检查文件。" };
+      }
+      return;
+    }
+    if (result.status !== "resolved") throw new Error("未收到有效的标记结果");
+    if (token === generation) {
+      conflict.value = null;
+      pendingMark.value = null;
+      message.value = { type: "success", text: "已解决并标记" };
+    }
+    onResolved(path, file);
   } catch (e) {
-    message.value = { type: "error", text: String(e) };
+    if (token === generation) {
+      conflict.value = null;
+      pendingMark.value = null;
+      const prefix = retry ? "未能重试标记：" : "未能完成解决操作：";
+      message.value = { type: "error", text: prefix + String(e) + "；请刷新冲突视图并检查文件状态。" };
+    }
   } finally {
-    resolving.value = false;
+    if (token === generation) resolving.value = false;
   }
 }
 
-async function openInEditor() {
+async function openInEditor(line?: number) {
+  const token = generation;
   try {
-    await api.openIn(props.project.path, "vscode");
+    await api.openIn(props.project.path, "vscode", props.file, line);
   } catch (e) {
-    message.value = { type: "error", text: String(e) };
+    if (token === generation) message.value = { type: "error", text: String(e) };
   }
 }
 </script>
@@ -126,6 +204,9 @@ async function openInEditor() {
       content-style="flex: 1; min-height: 0; display: flex; flex-direction: column"
     >
       <div class="cv-inner">
+        <div class="toolbar">
+          <n-button size="tiny" :disabled="resolving" @click="load()">刷新冲突视图</n-button>
+        </div>
         <n-alert
           v-if="message"
           :type="message.type"
@@ -136,14 +217,18 @@ async function openInEditor() {
           {{ message.text }}
         </n-alert>
 
+        <div v-if="pendingMark" class="toolbar" role="status">
+          <span>文件内容已写入，但尚未标记为已解决。</span>
+          <n-button type="primary" :loading="resolving" :disabled="resolving" @click="retryMark">仅重试标记</n-button>
+        </div>
         <n-empty
-          v-if="conflict && blockCount === 0 && !loading"
+          v-else-if="conflict && blockCount === 0 && !loading"
           description="未检测到冲突标记（<<<<<<< >>>>>>>），可能需要手动编辑解决"
           style="padding: 40px 0"
         >
           <template #extra>
             <n-space>
-              <n-button size="small" @click="openInEditor">用 VS Code 打开</n-button>
+              <n-button size="small" @click="openInEditor()">用 VS Code 打开文件</n-button>
             </n-space>
           </template>
         </n-empty>
@@ -151,12 +236,12 @@ async function openInEditor() {
         <template v-if="blockCount > 0">
           <div class="toolbar">
             <div class="toolbar-left">
-              <span class="hint">共 {{ blockCount }} 处冲突</span>
-              <n-button size="tiny" @click="setAll('ours')">全部保留本地</n-button>
-              <n-button size="tiny" @click="setAll('theirs')">全部保留传入</n-button>
+              <span class="hint">已选择 {{ chosenCount }} / {{ blockCount }} 处冲突</span>
+              <n-button size="tiny" :disabled="resolving" @click="setAll('ours')">全部保留本地</n-button>
+              <n-button size="tiny" :disabled="resolving" @click="setAll('theirs')">全部保留传入</n-button>
             </div>
             <n-radio-group v-model:value="viewMode" size="small">
-              <n-radio-button value="compare">双栏对比</n-radio-button>
+              <n-radio-button value="compare" :disabled="!compareAvailable" :title="compareAvailable ? undefined : '当前文件无可用的双栏对比数据'">双栏对比</n-radio-button>
               <n-radio-button value="blocks">逐块视图</n-radio-button>
             </n-radio-group>
           </div>
@@ -170,6 +255,7 @@ async function openInEditor() {
                 :compare="conflict!.compare"
                 :blocks="conflict!.blocks"
                 :choices="choices"
+                :disabled="resolving"
                 @choose="onChoose"
               />
             </template>
@@ -177,9 +263,11 @@ async function openInEditor() {
             <template v-else>
               <div v-for="b in conflict!.blocks" :key="b.start_line" class="block">
                 <div class="block-head">
-                  <span>冲突 @ 行 {{ b.start_line }} - {{ b.end_line }}</span>
+                  <n-button text @click="openInEditor(b.start_line)" title="在 VS Code 中定位此冲突">冲突 @ 行 {{ b.start_line }} - {{ b.end_line }}</n-button>
                   <n-radio-group
-                    v-model:value="choices[b.start_line]"
+                    :value="choices[b.start_line] ?? null"
+                    :disabled="resolving"
+                    @update:value="(v) => onChoose(b.start_line, v)"
                     size="small"
                   >
                     <n-radio-button value="ours">保留本地</n-radio-button>
@@ -204,13 +292,13 @@ async function openInEditor() {
           <div class="actions">
             <n-button
               type="primary"
-              :disabled="!allChosen"
+              :disabled="!allChosen || resolving"
               :loading="resolving"
               @click="resolveAndMark"
             >
               写入并标记已解决
             </n-button>
-            <n-button @click="openInEditor">用 VS Code 手动编辑</n-button>
+            <n-button @click="openInEditor(conflict?.blocks[0]?.start_line)">用 VS Code 手动编辑</n-button>
           </div>
         </template>
       </div>

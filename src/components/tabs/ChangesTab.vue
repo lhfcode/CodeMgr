@@ -2,11 +2,11 @@
 /**
  * 变更页：文件列表 + 单文件 diff + 提交入口
  */
-import { computed, ref, watch } from "vue";
+import { computed, onScopeDispose, ref, watch } from "vue";
 import { api, type DiffResult, type FileChange, type Project } from "../../api";
 import { useProjectStore } from "../../stores/projects";
 import DiffViewer from "../DiffViewer.vue";
-import CommitDialog from "../CommitDialog.vue";
+import CommitDialog, { type CommitOutcome } from "../CommitDialog.vue";
 
 const props = defineProps<{ project: Project }>();
 const emit = defineEmits<{ refreshed: []; gotoConflict: [] }>();
@@ -20,7 +20,11 @@ const diffLoading = ref(false);
 const checked = ref<string[]>([]);
 const commitShow = ref(false);
 /** 提交成功后的可撤销横幅 */
-const undoBanner = ref(false);
+const undoBanner = ref<{ path: string; vcs: "git"; oid: string } | null>(null);
+let diffRequest = 0;
+let projectGeneration = 0;
+let disposed = false;
+onScopeDispose(() => { disposed = true; diffRequest++; projectGeneration++; });
 
 const status = computed(() => projectStore.statuses[props.project.path]);
 const changes = computed(() => status.value?.changes ?? []);
@@ -34,7 +38,7 @@ const sortedChanges = computed(() => {
 });
 
 const checkedFiles = computed(() =>
-  sortedChanges.value.filter((c) => checked.value.includes(c.path)),
+  sortedChanges.value.filter((c) => !isConflict(c) && checked.value.includes(c.path)),
 );
 const untrackedChecked = computed(() =>
   checkedFiles.value.filter((c) => c.status === "untracked").map((c) => c.path),
@@ -60,68 +64,88 @@ function statusLabel(c: FileChange) {
   return t?.label ?? c.status;
 }
 
-const conflictFiles = computed(() => changes.value.filter((c) => c.conflict));
+const isConflict = (c: FileChange) => c.conflict || c.status === "conflict";
+const conflictFiles = computed(() => changes.value.filter(isConflict));
+const commitBlocked = computed(() => conflictFiles.value.length > 0 || (status.value?.conflict_count ?? 0) > 0);
+const tracked = computed(() => sortedChanges.value.filter(c => !isConflict(c) && c.status !== "untracked"));
 
 async function clickFile(c: FileChange) {
+  const request = ++diffRequest;
   selectedFile.value = c;
   diffLoading.value = true;
   diff.value = null;
   try {
-    diff.value = await api.getDiff(
+    const loaded = await api.getDiff(
       props.project.path,
       props.project.vcs,
       c.path,
       c.status === "untracked",
     );
+    if (request === diffRequest) diff.value = loaded;
   } catch (e) {
-    window.$message?.error(String(e));
+    if (request === diffRequest) window.$message?.error(String(e));
   } finally {
-    diffLoading.value = false;
+    if (request === diffRequest) diffLoading.value = false;
   }
 }
 
 function checkAllTracked(v: boolean) {
   checked.value = v
-    ? sortedChanges.value.filter((c) => c.status !== "untracked").map((c) => c.path)
+    ? tracked.value.map((c) => c.path)
     : [];
 }
 
-const allTrackedChecked = computed(() => {
-  const tracked = sortedChanges.value.filter((c) => c.status !== "untracked");
-  return (
-    tracked.length > 0 &&
-    tracked.every((c) => checked.value.includes(c.path))
-  );
-});
+const allTrackedChecked = computed(() => tracked.value.length > 0 &&
+  tracked.value.every(c => checked.value.includes(c.path)));
 
-watch(
-  () => props.project.path,
-  () => {
-    selectedFile.value = null;
-    diff.value = null;
-    checked.value = [];
-  },
-);
-
-function onCommitDone(_ok: boolean) {
-  checked.value = [];
+watch([() => props.project.path, () => props.project.vcs], () => {
+  projectGeneration++;
+  diffRequest++;
   selectedFile.value = null;
+  diffLoading.value = false;
   diff.value = null;
-  // git 提交可撤销
-  undoBanner.value = props.project.vcs === "git";
-  projectStore.refreshStatus(props.project.path);
+  checked.value = [];
+  undoBanner.value = null;
+  commitShow.value = false;
+}, { flush: "sync" });
+
+function openCommit() {
+  if (commitBlocked.value || !checkedFiles.value.length) return;
+  undoBanner.value = null;
+  commitShow.value = true;
+}
+
+function onCommitDone({ path, vcs, files, result, push, current }: CommitOutcome) {
+  // 即使等待期间组件已卸载，仍刷新原仓库，不把结果写入新页面。
+  void projectStore.refreshStatus(path);
+  if (disposed || !current || props.project.path !== path || props.project.vcs !== vcs) return;
+  undoBanner.value = result.ok && vcs === "git" && push === "not-attempted" && result.commit_oid
+    ? { path, vcs, oid: result.commit_oid } : null;
+  if (result.ok) {
+    checked.value = checked.value.filter(file => !files.includes(file));
+    if (selectedFile.value && files.includes(selectedFile.value.path)) {
+      diffRequest++;
+      selectedFile.value = null;
+      diff.value = null;
+      diffLoading.value = false;
+    }
+  }
   emit("refreshed");
 }
 
 async function undoCommit() {
-  undoBanner.value = false;
+  const target = undoBanner.value;
+  undoBanner.value = null;
+  if (!target || disposed || target.path !== props.project.path || target.vcs !== props.project.vcs) return;
+  const generation = projectGeneration;
   try {
-    await api.undoLastCommit(props.project.path, props.project.vcs);
+    await api.undoLastCommit(target.path, target.vcs, target.oid);
+    void projectStore.refreshStatus(target.path);
+    if (generation !== projectGeneration) return;
     window.$message?.success("已撤销最近一次提交（改动保留在暂存区）");
-    projectStore.refreshStatus(props.project.path);
     emit("refreshed");
   } catch (e) {
-    window.$message?.error(String(e));
+    if (generation === projectGeneration) window.$message?.error(String(e));
   }
 }
 </script>
@@ -131,7 +155,7 @@ async function undoCommit() {
     <div v-if="undoBanner" class="undo-banner">
       <span>提交完成。</span>
       <a @click="undoCommit">撤销</a>
-      <a style="color: #999" @click="undoBanner = false">关闭</a>
+      <a style="color: #999" @click="undoBanner = null">关闭</a>
     </div>
     <n-alert
       v-if="conflictFiles.length > 0"
@@ -163,8 +187,8 @@ async function undoCommit() {
           <n-button
             size="tiny"
             type="primary"
-            :disabled="checkedFiles.length === 0"
-            @click="commitShow = true"
+            :disabled="commitBlocked || checkedFiles.length === 0"
+            @click="openCommit"
           >
             提交所选（{{ checkedFiles.length }}）
           </n-button>
@@ -177,7 +201,7 @@ async function undoCommit() {
           @click="clickFile(c)"
         >
           <n-checkbox
-            v-if="c.status !== 'conflict'"
+            v-if="!isConflict(c)"
             size="small"
             style="flex: none"
             :checked="checked.includes(c.path)"
@@ -219,7 +243,8 @@ async function undoCommit() {
       :project="project"
       :files="checkedFiles.map((c) => c.path)"
       :untracked-files="untrackedChecked"
-      @done="onCommitDone"
+      :blocked="commitBlocked"
+      :on-done="onCommitDone"
     />
   </div>
 </template>

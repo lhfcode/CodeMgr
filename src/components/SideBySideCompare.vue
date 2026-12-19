@@ -5,16 +5,17 @@
  * 两栏按行对齐；每个冲突块上方有一条操作栏，直接选择保留哪一侧。
  * 数据（行对齐关系）由后端 build_compare 计算，本组件只做渲染。
  */
-import { computed } from "vue";
-import type { ConflictBlock, ConflictCompare } from "../api";
+import { computed, nextTick, ref, watch } from "vue";
+import type { BlockChoice, ConflictBlock, ConflictCompare } from "../api";
 
 const props = defineProps<{
   compare: ConflictCompare;
   blocks: ConflictBlock[];
   /** 冲突块 start_line -> "ours" | "theirs" | "both" */
-  choices: Record<number, string>;
+  choices: Partial<Record<number, BlockChoice["choice"]>>;
+  disabled?: boolean;
 }>();
-const emit = defineEmits<{ choose: [startLine: number, value: string] }>();
+const emit = defineEmits<{ choose: [startLine: number, value: BlockChoice["choice"]] }>();
 
 /** 块索引：start_line -> 序号(1-based) + 块信息 */
 const blockByStart = computed(() => {
@@ -22,6 +23,41 @@ const blockByStart = computed(() => {
   props.blocks.forEach((b, i) => m.set(b.start_line, { index: i + 1, block: b }));
   return m;
 });
+
+// 按对齐行分页，而非按像素估高；任一侧折行都不会改变分页边界。
+const PAGE_SIZE = 120;
+const page = ref(0);
+const pageCount = computed(() => Math.ceil(props.compare.rows.length / PAGE_SIZE));
+const jumpNumber = ref<number | string>(1);
+const validJump = computed(() => Number.isInteger(jumpNumber.value) &&
+  Number(jumpNumber.value) >= 1 && Number(jumpNumber.value) <= props.blocks.length);
+const container = ref<HTMLElement | null>(null);
+watch(() => props.compare, () => {
+  page.value = 0;
+  jumpNumber.value = 1;
+});
+
+async function showRow(index: number) {
+  if (index < 0 || index >= props.compare.rows.length) return;
+  page.value = Math.floor(index / PAGE_SIZE);
+  await nextTick();
+  container.value?.querySelector(`[data-row="${index}"]`)?.scrollIntoView({ block: "center" });
+}
+
+// 按需生成跳转索引，不为每个块创建下拉选项，也不在 choices 变化时重扫文件。
+const firstRowByBlock = computed(() => {
+  const first = new Map<number, number>();
+  props.compare.rows.forEach(({ block }, i) => {
+    if (block != null && !first.has(block)) first.set(block, i);
+  });
+  return first;
+});
+function jumpToBlock() {
+  if (!validJump.value) return;
+  const block = props.blocks[Number(jumpNumber.value) - 1];
+  const first = firstRowByBlock.value.get(block.start_line);
+  if (first != null) void showRow(first);
+}
 
 interface RowView {
   key: number;
@@ -38,7 +74,6 @@ interface RowView {
   rightNo: number | null;
   leftText: string;
   rightText: string;
-  choice: string;
 }
 
 const rows = computed<RowView[]>(() => {
@@ -46,10 +81,12 @@ const rows = computed<RowView[]>(() => {
   const local = props.compare?.local ?? [];
   const remote = props.compare?.remote ?? [];
   const out: RowView[] = [];
-  for (let i = 0; i < aligned.length; i++) {
+  const start = page.value * PAGE_SIZE;
+  const end = Math.min(start + PAGE_SIZE, aligned.length);
+  for (let i = start; i < end; i++) {
     const r = aligned[i];
     const hit = r.block != null ? blockByStart.value.get(r.block) : undefined;
-    const prev = i > 0 ? aligned[i - 1] : null;
+    const prev = i > start ? aligned[i - 1] : null;
     out.push({
       key: i,
       block: r.block,
@@ -63,14 +100,13 @@ const rows = computed<RowView[]>(() => {
       rightNo: r.remote,
       leftText: r.local != null ? local[r.local - 1] ?? "" : "",
       rightText: r.remote != null ? remote[r.remote - 1] ?? "" : "",
-      choice: r.block != null ? props.choices[r.block] ?? "ours" : "",
     });
   }
   return out;
 });
 
-function onChoose(block: number | null, value: string) {
-  if (block == null) return;
+function onChoose(block: number | null, value: BlockChoice["choice"]) {
+  if (block == null || props.disabled) return;
   emit("choose", block, value);
 }
 
@@ -78,10 +114,11 @@ function onChoose(block: number | null, value: string) {
 function cellClass(row: RowView, side: "left" | "right") {
   const no = side === "left" ? row.leftNo : row.rightNo;
   if (no == null) return "filler";
-  if (row.block == null) return "";
+  const choice = row.block == null ? null : props.choices[row.block];
+  if (!choice) return "";
   const keep =
-    row.choice === "both" ||
-    (side === "left" ? row.choice === "ours" : row.choice === "theirs");
+    choice === "both" ||
+    (side === "left" ? choice === "ours" : choice === "theirs");
   return [
     side === "left" ? "side-ours" : "side-theirs",
     keep ? "kept" : "dropped",
@@ -90,8 +127,18 @@ function cellClass(row: RowView, side: "left" | "right") {
 </script>
 
 <template>
-  <div class="cmp">
+  <div ref="container" class="cmp">
     <div class="cmp-head">
+      <nav v-if="pageCount > 1" class="cmp-pages" aria-label="对比分页">
+        <button type="button" :disabled="page === 0" @click="showRow((page - 1) * PAGE_SIZE)">上一页</button>
+        <span>第 {{ page + 1 }} / {{ pageCount }} 页</span>
+        <button type="button" :disabled="page + 1 >= pageCount" @click="showRow((page + 1) * PAGE_SIZE)">下一页</button>
+        <form v-if="blocks.length" @submit.prevent="jumpToBlock">
+          <label>冲突 #<input v-model.number="jumpNumber" type="number" min="1" :max="blocks.length" required /></label>
+          <span>/ {{ blocks.length }}</span>
+          <button type="submit" :disabled="!validJump">跳转</button>
+        </form>
+      </nav>
       <div class="cmp-head-cell">
         <span class="dot ours"></span>
         <span>本地 (ours)</span>
@@ -105,7 +152,7 @@ function cellClass(row: RowView, side: "left" | "right") {
     </div>
 
     <template v-for="row in rows" :key="row.key">
-      <div v-if="row.isBlockStart" class="cmp-bar">
+      <div v-if="row.isBlockStart" class="cmp-bar" :data-row="row.key">
         <span class="bar-title">
           冲突 #{{ row.blockIndex }}
           <span class="bar-sub">
@@ -115,8 +162,9 @@ function cellClass(row: RowView, side: "left" | "right") {
         </span>
         <n-radio-group
           size="small"
-          :value="row.choice"
-          @update:value="(v: string) => onChoose(row.block, v)"
+          :value="choices[row.startLine] ?? null"
+          :disabled="disabled"
+          @update:value="(v) => onChoose(row.block, v)"
         >
           <n-radio-button value="ours">取本地</n-radio-button>
           <n-radio-button value="theirs">取传入</n-radio-button>
@@ -124,7 +172,7 @@ function cellClass(row: RowView, side: "left" | "right") {
         </n-radio-group>
       </div>
 
-      <div class="cmp-row" :class="{ 'in-block': row.block != null }">
+      <div class="cmp-row" :data-row="row.key" :class="{ 'in-block': row.block != null }">
         <div class="cmp-cell" :class="cellClass(row, 'left')">
           <span class="ln">{{ row.leftNo ?? "" }}</span>
           <span v-if="row.leftNo != null" class="tx">{{ row.leftText }}</span>
@@ -162,6 +210,17 @@ function cellClass(row: RowView, side: "left" | "right") {
   font-size: 12px;
   color: #555;
 }
+.cmp-pages {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px solid #ececec;
+}
+.cmp-pages form { display: inline-flex; align-items: center; gap: 4px; }
+.cmp-pages input { width: 6em; }
 .cmp-head-cell {
   display: flex;
   align-items: center;

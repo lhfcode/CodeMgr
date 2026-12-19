@@ -10,7 +10,7 @@ import { api, type Project } from "../api";
 import { useProjectStore } from "../stores/projects";
 
 const props = defineProps<{ projects: Project[] }>();
-const show = defineModel<boolean>({ default: false });
+const show = defineModel<boolean>("show", { required: true });
 
 const projectStore = useProjectStore();
 const running = ref(false);
@@ -37,15 +37,22 @@ const allOutput = computed(() =>
     .join("\n\n"),
 );
 
-watch(show, async (v) => {
-  if (v && props.projects.length > 0 && !running.value) {
-    await prepare();
+const busy = computed(() => predicting.value || running.value);
+// 父级也可直接关闭弹窗；旧轮次的 IPC 返回时不能覆盖新一轮预判。
+let round = 0;
+watch(show, (visible) => {
+  if (visible) {
+    void prepare();
+  } else {
+    round++;
+    predicting.value = false;
   }
-});
+}, { immediate: true });
 
 /** 阶段一：预测各仓库 pull 的冲突文件数 */
 async function prepare() {
-  running.value = false;
+  if (busy.value || !show.value) return;
+  const current = ++round;
   finished.value = false;
   predicting.value = true;
   pending.value = [...props.projects];
@@ -56,21 +63,22 @@ async function prepare() {
   // 有限并发预判
   const queue = [...props.projects];
   const worker = async () => {
-    while (queue.length > 0) {
+    while (current === round && queue.length > 0) {
       const p = queue.shift()!;
       try {
         const files = await api.predictPullConflicts(p.path, p.vcs);
-        predictions.value[p.path] = files.length;
+        if (current === round) predictions.value[p.path] = files?.length ?? -1;
       } catch {
-        predictions.value[p.path] = -1;
+        if (current === round) predictions.value[p.path] = -1;
       }
     }
   };
   await Promise.all([worker(), worker(), worker()]);
-  predicting.value = false;
+  if (current === round) predicting.value = false;
 }
 
 async function run() {
+  if (!show.value || busy.value || finished.value || !pending.value.length) return;
   running.value = true;
   finished.value = false;
   const targets = pending.value;
@@ -87,11 +95,11 @@ async function run() {
       results.value[i] = {
         ...results.value[i],
         ok: r.ok,
-        output: r.output,
+        output: r.record_warning ? `${r.output}\n更新时间未保存：${r.record_warning}` : r.output,
         hasConflict: r.has_conflict,
       };
       // 写入自动/手动更新日志
-      api
+      await api
         .appendAutoLog({
           time: new Date().toISOString(),
           kind: "manual",
@@ -101,7 +109,10 @@ async function run() {
           has_conflict: r.has_conflict,
           summary: r.output.slice(0, 200),
         })
-        .catch(() => {});
+        .catch(e => {
+          results.value[i].output += `\n更新日志未保存：${String(e)}`;
+          window.$message?.warning(`${p.name} 的更新日志未保存：${String(e)}`);
+        });
     } catch (e) {
       results.value[i] = {
         ...results.value[i],
@@ -125,12 +136,12 @@ const summary = computed(() => {
 </script>
 
 <template>
-  <n-modal v-model:show="show">
+  <n-modal v-model:show="show" :mask-closable="!busy" :close-on-esc="!busy">
     <n-card
       title="批量更新"
       style="width: 800px"
       :bordered="false"
-      :closable="!running"
+      :closable="!busy"
       @close="show = false"
     >
       <!-- 预判阶段 -->
@@ -155,7 +166,7 @@ const summary = computed(() => {
       <!-- 预判完成：确认执行 -->
       <template v-else-if="!running && !finished">
         <n-alert type="info" :bordered="false" style="margin-bottom: 10px">
-          预判完成：勾选要更新的仓库，跳过预测到冲突的仓库（可选强制更新）
+          勾选要更新的仓库。Git 预判基于本地已有的上游记录，不会刷新远端；实际拉取结果可能不同。
         </n-alert>
         <div class="pred-list">
           <div v-for="p in props.projects" :key="p.path" class="pred-row">

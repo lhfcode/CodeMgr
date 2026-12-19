@@ -17,42 +17,40 @@ fn exe_dir() -> Option<PathBuf> {
         .map(std::path::Path::to_path_buf)
 }
 
-pub fn is_portable() -> bool {
-    exe_dir()
-        .map(|d| d.join(PORTABLE_MARKER).exists())
-        .unwrap_or(false)
-}
-
 fn default_data_root() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(DATA_DIR_NAME)
 }
 
-/// 解析数据根目录（结果进程内缓存一次）
-pub fn data_root() -> PathBuf {
-    static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(resolve_data_root).clone()
+/// 路径和模式取自同一次启动判断；增删 portable 标记须重启生效。
+fn location() -> &'static (PathBuf, &'static str) {
+    static LOCATION: OnceLock<(PathBuf, &'static str)> = OnceLock::new();
+    LOCATION.get_or_init(|| resolve_location(exe_dir(), default_data_root()))
 }
-
-fn resolve_data_root() -> PathBuf {
-    // 便携版：数据跟随 exe 目录
-    if let Some(dir) = exe_dir() {
-        if dir.join(PORTABLE_MARKER).exists() {
-            return dir.join(PORTABLE_DATA_DIR);
-        }
-    }
-    // 标准版：用户级目录
-    let default = default_data_root();
-    let _ = std::fs::create_dir_all(&default);
-    default
+fn resolve_location(exe: Option<PathBuf>, default: PathBuf) -> (PathBuf, &'static str) {
+    if let Some(dir) = exe.filter(|p| p.join(PORTABLE_MARKER).is_file()) {
+        (dir.join(PORTABLE_DATA_DIR), "portable")
+    } else { (default, "default") }
 }
+pub fn data_root() -> PathBuf { location().0.clone() }
+pub fn data_path_mode() -> &'static str { location().1 }
 
-/// 数据目录模式（供设置页展示）："portable" | "default"
-pub fn data_path_mode() -> &'static str {
-    if is_portable() {
-        "portable"
-    } else {
-        "default"
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn portable_mode_and_root_are_one_snapshot() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let standard = dir.join("standard");
+        let resolve = || resolve_location(Some(dir.clone()), standard.clone());
+        assert_eq!(resolve(), (standard.clone(), "default"));
+        std::fs::write(dir.join(PORTABLE_MARKER), b"").unwrap();
+        let snapshot = resolve();
+        std::fs::remove_file(dir.join(PORTABLE_MARKER)).unwrap();
+        assert_eq!(snapshot, (dir.join("data"), "portable"));
+        assert_eq!(resolve(), (standard, "default"));
+        std::fs::remove_dir(dir).unwrap();
     }
 }

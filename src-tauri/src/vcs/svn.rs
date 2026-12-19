@@ -13,21 +13,136 @@ pub async fn run_svn(
     proc::run(exe, args, cwd, timeout_secs).await
 }
 
-/// svn status 第一列状态映射
-fn map_status(c: char) -> Option<(&'static str, bool)> {
-    // 返回 (统一状态名, 是否冲突)
-    let r = match c {
-        'M' => ("modified", false),
-        'A' => ("added", false),
-        'D' => ("deleted", false),
-        'R' => ("replaced", false),
-        'C' => ("conflict", true),
-        '?' => ("untracked", false),
-        '!' => ("missing", false),
-        '~' => ("modified", false),
-        _ => return None,
+/// svn status has seven fixed ASCII columns followed by one separator; do not trim the path.
+fn status_entry(line: &str) -> Option<FileChange> {
+    let b = line.as_bytes();
+    if b.len() <= 8
+        || b[7] != b' '
+        || !b" ACDIMRX?!~".contains(&b[0])
+        || !b" CM".contains(&b[1])
+        || !b" L".contains(&b[2])
+        || !b" +".contains(&b[3])
+        || !b" SX".contains(&b[4])
+        || !b" KOTB".contains(&b[5])
+        || !b" C".contains(&b[6])
+    {
+        return None;
+    }
+    let kind = if b[6] == b'C' {
+        "tree"
+    } else if b[1] == b'C' {
+        "property"
+    } else if b[0] == b'C' {
+        "text"
+    } else {
+        ""
     };
-    Some(r)
+    let status = if !kind.is_empty() {
+        "conflict"
+    } else {
+        match b[0] {
+            b'M' | b'~' => "modified",
+            b'A' => "added",
+            b'D' => "deleted",
+            b'R' => "replaced",
+            b'?' => "untracked",
+            b'!' => "missing",
+            b' ' if b[1] == b'M' => "modified",
+            _ => return None,
+        }
+    };
+    Some(FileChange {
+        path: line[8..].into(),
+        status: status.into(),
+        staged: false,
+        conflict: !kind.is_empty(),
+        conflict_kind: kind.into(),
+        conflict_blocks: None,
+    })
+}
+
+// A content C alone can mean binary. SVN decides whether to merge by MIME type;
+// even ASCII bytes (and literal marker-looking lines) may be application/octet-stream.
+async fn text_blocks(root: &str, file: &str, exe: &str) -> Option<u32> {
+    let target = format!("{file}@");
+    let mime = run_svn(
+        exe,
+        &["propget", "svn:mime-type", "--", &target],
+        root,
+        TIMEOUT_FAST,
+    )
+    .await
+    .ok()?;
+    if mime.success() {
+        let mime = mime.stdout.trim();
+        if !mime.starts_with("text/") && !matches!(mime, "image/x-xbitmap" | "image/x-xpixmap") {
+            return None;
+        }
+    } else if !mime.stderr.contains("W200017") {
+        return None;
+    } // property absent
+    let p = std::path::Path::new(root).join(file);
+    tokio::task::spawn_blocking(move || {
+        if !std::fs::symlink_metadata(&p).ok()?.is_file() {
+            return None;
+        }
+        let s = std::fs::read_to_string(p).ok()?;
+        if s.as_bytes().contains(&0) {
+            return None;
+        }
+        // Invalid markers still denote a text conflict with zero editable blocks.
+        Some(super::strict_blocks(&s).map_or(0, |blocks| blocks.len() as u32))
+    })
+    .await
+    .ok()?
+}
+
+pub async fn editable_conflict(root: &str, file: &str, exe: &str) -> Result<bool, String> {
+    let target = format!("{file}@");
+    let out = run_svn(
+        exe,
+        &["status", "--depth", "empty", "--", &target],
+        root,
+        TIMEOUT_FAST,
+    )
+    .await?;
+    if !out.success() {
+        return Err(out.all());
+    }
+    let mut entries = out.stdout.lines().filter_map(status_entry);
+    if entries.next().is_some_and(|c| {
+        c.conflict_kind == "text" && std::path::Path::new(&c.path) == std::path::Path::new(file)
+    }) && entries.next().is_none() {
+        // Inability to verify MIME/working bytes is not proof that the conflict went away.
+        return text_blocks(root, file, exe).await.map(|_| true)
+            .ok_or_else(|| "无法确认是可安全编辑的 SVN 文本冲突，请刷新或使用 SVN 工具处理".into());
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+async fn require_text_conflict(root: &str, file: &str, exe: &str) -> Result<(), String> {
+    editable_conflict(root, file, exe).await?.then_some(()).ok_or_else(|| "文件不处于 SVN 文本冲突状态".into())
+}
+
+// svn info --xml on cwd emits one entry. Limit attribute lookup to its opening tag:
+// nested <commit revision="..."> is the last-changed revision, a different value.
+fn info_branch(xml: &str) -> Option<String> {
+    let (_, entry) = xml.split_once("<entry")?;
+    let (head, body) = entry.split_once('>')?;
+    let (body, _) = body.split_once("</entry>")?;
+    let rev = head.split_ascii_whitespace().find_map(|attr| {
+        attr.strip_prefix("revision=\"")?.strip_suffix('"')
+    })?;
+    if rev.is_empty() || !rev.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let url = extract_tag(body, "url").unwrap_or_default();
+    let url = xml_unescape(url.trim());
+    match url.trim_end_matches('/').rsplit('/').next() {
+        Some(segment) if !segment.is_empty() => Some(format!("r{rev} · {segment}")),
+        _ => Some(format!("r{rev}")),
+    }
 }
 
 pub async fn status(path: &str, exe: &str) -> RepoStatus {
@@ -36,22 +151,14 @@ pub async fn status(path: &str, exe: &str) -> RepoStatus {
         ..Default::default()
     };
 
-    // 分支信息：revision + URL 末段
-    if let Ok(out) = run_svn(exe, &["info", "--show-item", "revision"], path, TIMEOUT_FAST).await {
-        if out.success() {
-            let rev = out.stdout.trim().to_string();
-            if let Ok(u) = run_svn(exe, &["info", "--show-item", "url"], path, TIMEOUT_FAST).await {
-                let url = u.stdout.trim().trim_end_matches('/').to_string();
-                let seg = url.rsplit('/').next().unwrap_or("").to_string();
-                st.branch = if seg.is_empty() {
-                    format!("r{}", rev)
-                } else {
-                    format!("r{} · {}", rev, seg)
-                };
-            } else {
-                st.branch = format!("r{}", rev);
-            }
-        }
+    // Read working revision (not last-changed revision) and URL for cwd in one process.
+    match run_svn(exe, &["info", "--xml"], path, TIMEOUT_FAST).await {
+        Ok(out) if out.success() => match info_branch(&out.stdout) {
+            Some(branch) => st.branch = branch,
+            None => st.error = Some("svn info 未返回有效的工作副本版本".into()),
+        },
+        Ok(out) => st.error = Some(format!("svn info 失败: {}", out.all().trim())),
+        Err(e) => st.error = Some(e),
     }
 
     let out = match run_svn(exe, &["status"], path, TIMEOUT_FAST).await {
@@ -66,63 +173,35 @@ pub async fn status(path: &str, exe: &str) -> RepoStatus {
         }
     };
 
-    let mut clean = true;
-    for line in out.stdout.lines() {
-        let first = match line.chars().next() {
-            Some(c) => c,
-            None => continue,
-        };
-        if first == ' ' {
-            continue;
+    for mut change in out.stdout.lines().filter_map(status_entry) {
+        if change.conflict_kind == "text" {
+            change.conflict_blocks = text_blocks(path, &change.path, exe).await;
+            if change.conflict_blocks.is_none() {
+                change.conflict_kind = "binary".into();
+            }
         }
-        let path_str = if line.len() > 8 {
-            line[8..].trim().to_string()
-        } else {
-            continue;
-        };
-        if let Some((name, conflict)) = map_status(first) {
-            clean = false;
-            st.changes.push(FileChange {
-                path: path_str,
-                status: name.to_string(),
-                staged: false,
-                conflict,
-                conflict_kind: if conflict { "text".into() } else { String::new() },
-                conflict_blocks: None,
-            });
-        }
+        st.changes.push(change);
     }
-
     st.conflict_count = st.changes.iter().filter(|c| c.conflict).count();
-    st.clean = clean && st.changes.is_empty();
+    st.clean = st.error.is_none() && st.changes.is_empty();
     st
 }
 
-pub async fn diff(path: &str, file: &str, untracked: bool, exe: &str) -> Result<DiffResult, String> {
-    let file = file.to_string();
+pub async fn diff(
+    path: &str,
+    file: &str,
+    untracked: bool,
+    exe: &str,
+) -> Result<DiffResult, String> {
+    super::check_preview_path(path, file)?;
     if untracked {
-        let base = path.to_string();
-        let rel = file.clone();
-        let full =
-            tokio::task::spawn_blocking(move || std::fs::read_to_string(join(&base, &rel)))
-                .await
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default();
-        return Ok(DiffResult {
-            file,
-            text: String::new(),
-            untracked: true,
-            full_content: Some(full),
-        });
+        return super::untracked_preview(path, file).await;
     }
-
-    let out = run_svn(exe, &["diff", "--internal-diff", &file], path, TIMEOUT_FAST).await?;
-    Ok(DiffResult {
-        file,
-        text: if out.success() { out.stdout } else { out.all() },
-        untracked: false,
-        full_content: None,
-    })
+    // 单目标工作区 diff 将 @ 视作文件名的一部分；./ 强制本地目标。
+    let target = format!("./{file}");
+    let out = proc::run_preview(exe, &["diff", "--internal-diff", "--depth", "empty", "--", &target],
+        path, TIMEOUT_FAST, super::PREVIEW_BYTES).await?;
+    super::tracked_preview(file, out)
 }
 
 pub async fn log(path: &str, limit: u32, exe: &str) -> Result<Vec<LogEntry>, String> {
@@ -146,7 +225,9 @@ fn parse_log_xml(xml: &str) -> Vec<LogEntry> {
     let mut rest = xml;
     while let Some(pos) = rest.find("<logentry") {
         let seg_start = &rest[pos..];
-        let seg_end = seg_start.find("</logentry>").map(|i| i + "</logentry>".len());
+        let seg_end = seg_start
+            .find("</logentry>")
+            .map(|i| i + "</logentry>".len());
         let seg = match seg_end {
             Some(e) => &seg_start[..e],
             None => break,
@@ -177,11 +258,7 @@ fn extract_attr(source: &str, tag_open: &str, attr: &str) -> String {
         return String::new();
     };
     let val_start = &head[a + pat.len()..];
-    val_start
-        .split('"')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    val_start.split('"').next().unwrap_or("").to_string()
 }
 
 fn extract_tag(source: &str, tag: &str) -> Option<String> {
@@ -192,12 +269,37 @@ fn extract_tag(source: &str, tag: &str) -> Option<String> {
     Some(source[s..e].to_string())
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+// Decode XML once; in particular, &amp;#38; is literal text, not a second reference.
+fn xml_unescape(mut s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    while let Some((prefix, rest)) = s.split_once('&') {
+        text.push_str(prefix);
+        let Some((entity, tail)) = rest.split_once(';') else {
+            text.push('&');
+            s = rest;
+            break;
+        };
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity.strip_prefix("#x").and_then(|n| u32::from_str_radix(n, 16).ok())
+                .or_else(|| entity.strip_prefix('#')?.parse().ok())
+                .and_then(char::from_u32),
+        };
+        if let Some(ch) = decoded {
+            text.push(ch);
+        } else {
+            text.push('&');
+            text.push_str(entity);
+            text.push(';');
+        }
+        s = tail;
+    }
+    text.push_str(s);
+    text
 }
 
 /// svn date 形如 2026-01-02T15:04:05.123456Z，截取为友好显示
@@ -213,8 +315,8 @@ pub async fn add(path: &str, files: &[String], exe: &str) -> Result<String, Stri
     if files.is_empty() {
         return Ok(String::new());
     }
-    let mut args = vec!["add".to_string(), "--force".to_string()];
-    args.extend(files.iter().cloned());
+    let mut args = vec!["add".to_string(), "--force".into(), "--depth".into(), "empty".into(), "--".into()];
+    args.extend(files.iter().map(|f| format!("./{f}@")));
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = run_svn(exe, &refs, path, TIMEOUT_FAST).await?;
     if out.success() {
@@ -230,17 +332,15 @@ pub async fn commit(
     files: &[String],
     exe: &str,
 ) -> Result<crate::models::OpResult, String> {
-    let mut args = vec!["commit".to_string(), "-m".to_string(), message.to_string()];
-    args.extend(files.iter().cloned());
+    let mut args = vec!["commit".to_string(), "-m".into(), message.into(), "--depth".into(), "empty".into(), "--".into()];
+    args.extend(files.iter().map(|f| format!("./{f}@")));
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = run_svn(exe, &refs, path, TIMEOUT_NET).await?;
     let all = out.all();
-    let has_conflict = all.contains('C')
-        && all
-            .lines()
-            .any(|l| l.chars().next().map(|c| c == 'C').unwrap_or(false));
+    // “Committed revision …” 是成功回执，不是冲突。E155015 是工作副本冲突错误。
+    let has_conflict = !out.success() && out.stderr.contains("E155015");
     Ok(crate::models::OpResult {
-        ok: out.success() && !has_conflict,
+        ok: out.success(),
         output: all.trim().to_string(),
         has_conflict,
     })
@@ -248,11 +348,18 @@ pub async fn commit(
 
 /// svn update
 pub async fn update(path: &str, exe: &str) -> Result<crate::models::OpResult, String> {
-    let out = run_svn(exe, &["update"], path, TIMEOUT_NET).await?;
+    let out = run_svn(exe, &["update", "--accept", "postpone"], path, TIMEOUT_NET).await?;
     let all = out.all();
-    let has_conflict = all
+    // Includes remaining conflicts, even if this update emitted no conflict notification.
+    let current = run_svn(exe, &["status"], path, TIMEOUT_FAST).await?;
+    if !current.success() {
+        return Err(format!("{}\n{}", all.trim(), current.all().trim()));
+    }
+    let has_conflict = current
+        .stdout
         .lines()
-        .any(|l| l.starts_with('C') || l.contains("Summary of conflicts"));
+        .filter_map(status_entry)
+        .any(|c| c.conflict);
     Ok(crate::models::OpResult {
         ok: out.success() && !has_conflict,
         output: all.trim().to_string(),
@@ -280,90 +387,6 @@ pub async fn repo_url(path: &str, exe: &str) -> Result<String, String> {
     }
 }
 
-/// 标记冲突已解决
-pub async fn resolve(path: &str, files: &[String], exe: &str) -> Result<String, String> {
-    let mut ok = Vec::new();
-    let mut errs = Vec::new();
-    for f in files {
-        let out = run_svn(exe, &["resolve", "--accept", "working", f], path, TIMEOUT_FAST).await?;
-        if out.success() {
-            ok.push(f.clone());
-        } else {
-            errs.push(format!("{}: {}", f, out.all().trim()));
-        }
-    }
-    if errs.is_empty() {
-        Ok("已标记解决".into())
-    } else {
-        Err(errs.join("\n"))
-    }
-}
-
-fn join(base: &str, rel: &str) -> String {
-    let mut p = std::path::PathBuf::from(base);
-    p.push(rel);
-    p.to_string_lossy().into_owned()
-}
-
-/// 读取 svn 冲突文件的 base 内容（.r<oldRev> 辅助文件，取 revision 较小者）
-pub fn conflict_base_content(path: &str, file: &str) -> Option<String> {
-    // file 可能含子目录：辅助文件与工作文件同目录，按 basename 匹配
-    let full = std::path::PathBuf::from(path).join(file);
-    let dir = full.parent()?.to_path_buf();
-    let base_name = full.file_name()?.to_string_lossy().into_owned();
-    let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
-    let read_dir = std::fs::read_dir(&dir).ok()?;
-    for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(stripped) = name.strip_prefix(&format!("{}.", base_name)) {
-            if let Some(num) = stripped.strip_prefix(".r") {
-                if let Ok(rev) = num.parse::<u32>() {
-                    revs.push((rev, entry.path()));
-                }
-            }
-        }
-    }
-    revs.sort_by_key(|(rev, _)| *rev);
-    let (_, base_path) = revs.first()?;
-    std::fs::read_to_string(base_path).ok()
-}
-
-/// manual 冲突按侧解决：ours = .mine 工作区内容；theirs = 较大 revision 的 .r 文件
-pub fn resolve_manual_copy(path: &str, file: &str, side: &str) -> Result<(), String> {
-    let full = std::path::PathBuf::from(path).join(file);
-    let dir = full
-        .parent()
-        .ok_or_else(|| "无效的文件路径".to_string())?
-        .to_path_buf();
-    let base_name = full
-        .file_name()
-        .ok_or_else(|| "无效的文件路径".to_string())?
-        .to_string_lossy()
-        .into_owned();
-    let mut revs: Vec<(u32, std::path::PathBuf)> = Vec::new();
-    if let Ok(read_dir) = std::fs::read_dir(&dir) {
-        for entry in read_dir.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stripped) = name.strip_prefix(&format!("{}.", base_name)) {
-                if let Some(num) = stripped.strip_prefix(".r") {
-                    if let Ok(rev) = num.parse::<u32>() {
-                        revs.push((rev, entry.path()));
-                    }
-                }
-            }
-        }
-    }
-    revs.sort_by_key(|(rev, _)| *rev);
-    let target = match side {
-        // ours：svn 冲突时工作区文件保持本地内容，直接用
-        "ours" => None,
-        _ => revs.last().map(|(_, p)| p.clone()),
-    };
-    if let Some(src) = target {
-        let content = std::fs::read_to_string(&src)
-            .map_err(|e| format!("读取 {} 失败: {}", src.display(), e))?;
-        let dst = join(path, file);
-        std::fs::write(&dst, content).map_err(|e| format!("写入失败: {}", e))?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "svn_status_tests.rs"]
+mod svn_status_tests;

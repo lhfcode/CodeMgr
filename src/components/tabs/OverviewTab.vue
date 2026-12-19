@@ -16,14 +16,13 @@ const diagShow = ref(false);
 
 const status = computed(() => projectStore.statuses[props.project.path]);
 
+// 绝对本地时间不依赖定时刷新，长时间停留在页面也不会显示过期的“刚刚”。
+const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 const lastFetchedText = computed(() => {
   const ts = status.value?.last_fetched;
-  if (!ts) return null;
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return "刚刚";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  return `${Math.floor(diff / 86_400_000)} 天前`;
+  if (ts == null) return null;
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime()) ? null : timeFormat.format(date);
 });
 
 const counts = computed(() => {
@@ -84,17 +83,18 @@ async function checkRemote() {
       </n-descriptions-item>
       <n-descriptions-item label="工作区状态">
         <n-tag
-          v-if="status"
+          v-if="status && !status.error"
           size="small"
           :type="status.clean ? 'success' : status.conflict_count > 0 ? 'error' : 'warning'"
           round
         >
           {{ status.clean ? "干净" : status.conflict_count > 0 ? `${status.conflict_count} 冲突待处理` : "有变更" }}
         </n-tag>
-        <span v-else>—</span>
+        <span v-else>{{ status?.error ? "状态未知" : "尚未读取" }}</span>
       </n-descriptions-item>
       <n-descriptions-item label="上次拉取">
-        <span v-if="lastFetchedText">{{ lastFetchedText }}</span>
+        <span v-if="status?.last_fetched_error" class="record-warning">更新时间读取失败：{{ status.last_fetched_error }}</span>
+        <span v-else-if="lastFetchedText">{{ lastFetchedText }}</span>
         <span v-else style="color: #bbb">无记录</span>
       </n-descriptions-item>
     </n-descriptions>
@@ -110,7 +110,7 @@ async function checkRemote() {
         <div class="num">{{ n }}</div>
         <div class="label">{{ statusNameMap[k] ?? k }}</div>
       </div>
-      <div v-if="Object.keys(counts).length === 0" class="clean-tip">
+      <div v-if="status?.clean && !status.error && Object.keys(counts).length === 0" class="clean-tip">
         ✅ 工作区干净，没有待处理的变更
       </div>
     </div>
@@ -129,6 +129,7 @@ async function checkRemote() {
 </template>
 
 <style scoped>
+.record-warning { color: #a65b00; overflow-wrap: anywhere; }
 .overview {
   padding: 4px 2px;
 }

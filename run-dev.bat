@@ -7,17 +7,9 @@ cd /d "%~dp0"
 rem Make sure cargo/rustup is on PATH (default rustup install location)
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
-rem If a previous dev instance is still running, offer to kill it first,
-rem otherwise Vite will fail with "Found another Vite dev process".
-tasklist /FI "IMAGENAME eq codemgr.exe" 2>nul | findstr /I "codemgr.exe" >nul
-if not errorlevel 1 (
-    echo An existing CodeMgr dev instance is still running.
-    choice /C YN /M "Kill it and start a fresh one"
-    if errorlevel 2 exit /b 0
-    taskkill /F /IM codemgr.exe >nul 2>nul
-    for /f "tokens=5" %%a in ('netstat -ano ^| findstr /R ":1420[^0-9]"') do taskkill /F /PID %%a >nul 2>nul
-    timeout /t 2 /nobreak >nul 2>nul
-)
+rem Inspect local TCP listeners only. Never take ownership of another process.
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command "try { $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners(); if ($listeners.Port -contains 1420) { Write-Host '[ERROR] Dev port 1420 is already in use. Nothing was stopped.'; exit 1 }; exit 0 } catch { Write-Error $_; exit 1 }"
+if errorlevel 1 exit /b 1
 
 where pnpm >nul 2>nul
 if errorlevel 1 (

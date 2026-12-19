@@ -12,28 +12,23 @@ const loading = ref(false);
 const error = ref<string | null>(null);
 const limit = ref(50);
 
-async function load() {
-  loading.value = true;
-  error.value = null;
-  try {
-    entries.value = await api.getLog(
-      props.project.path,
-      props.project.vcs,
-      limit.value,
-    );
-  } catch (e) {
-    error.value = String(e);
-    entries.value = [];
-  } finally {
-    loading.value = false;
-  }
-}
-
 watch(
-  () => props.project.path,
-  () => {
+  [() => props.project.path, () => props.project.vcs, limit],
+  async ([path, vcs, count], _, onCleanup) => {
+    // 换项目、换条数或卸载后，即使旧请求晚到，也不能再写页面状态。
+    let active = true;
+    onCleanup(() => { active = false; });
     entries.value = [];
-    load();
+    error.value = null;
+    loading.value = true;
+    try {
+      const result = await api.getLog(path, vcs, count);
+      if (active) entries.value = result;
+    } catch (e) {
+      if (active) error.value = String(e);
+    } finally {
+      if (active) loading.value = false;
+    }
   },
   { immediate: true },
 );
@@ -53,7 +48,6 @@ watch(
           { label: '100 条', value: 100 },
           { label: '200 条', value: 200 },
         ]"
-        @update:value="load"
       />
     </n-space>
 

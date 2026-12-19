@@ -1,6 +1,10 @@
 #[cfg(test)]
+#[path = "mark_contract_tests.rs"]
+mod mark_contract_tests;
+
+#[cfg(test)]
 mod tests {
-    use crate::vcs::{build_compare, parse_conflict_blocks, resolve_blocks_in_file};
+    use crate::vcs::{build_compare, parse_conflict_blocks, resolve_blocks_in_file_with_path};
     use crate::models::BlockChoice;
 
     // ---------- 集成测试：对真实测试仓库验证 VCS 命令链路 ----------
@@ -148,57 +152,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_malformed_tail_rejected_without_truncation() {
+        let f = std::env::temp_dir().join(format!("codemgr_tail_{}.txt", std::process::id()));
+        let good = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> remote\n";
+        for bad in ["<<<<<<< open\nimportant tail", "=======\n", ">>>>>>> stray", "||||||| stray",
+                    "<<<<<<< a\n<<<<<<< b\n=======\ny\n>>>>>>> r\n",
+                    "<<<<<<< a\nx\n=======\ny\n=======\n>>>>>>> r\n"] {
+            let content = format!("{good}{bad}");
+            std::fs::write(&f, &content).unwrap();
+            let r = resolve_blocks_in_file_with_path(&f, &[BlockChoice {start_line: 1, choice: "ours".into()}], &content);
+            assert!(r.is_err(), "accepted malformed tail: {bad:?}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), content);
+        }
+        std::fs::remove_file(&f).unwrap();
+    }
+
     // ---------- 冲突自动求解引擎 ----------
 
     #[test]
-    fn test_auto_resolve_one_side_change() {
-        use crate::conflict_engine::auto_resolve_file;
-        // base 含 func 旧实现；ours 段（"old body"）在 base 中存在 → 本地未改 → 取传入
-        let base = "line1\nfunc:\nold body\nline4\n";
-        let working = "line1\n<<<<<<< HEAD\nold body\n=======\nnew body\n>>>>>>> remote\nline4\n";
-        let r = auto_resolve_file("a.txt", working, Some(base));
-        assert_eq!(r.total_blocks, 1);
-        assert_eq!(r.resolved_blocks, 1);
-        assert_eq!(r.decisions[0].choice, "theirs");
-    }
-
-    #[test]
-    fn test_auto_resolve_whitespace_only() {
-        use crate::conflict_engine::auto_resolve_file;
-        let base = "a\nb\nc\n";
-        let working = "a\n<<<<<<< HEAD\nb\n=======\n  b  \n>>>>>>> remote\nc\n";
-        let r = auto_resolve_file("a.txt", working, Some(base));
-        assert_eq!(r.resolved_blocks, 1);
-        assert_eq!(r.decisions[0].choice, "ours");
+    fn test_auto_uses_only_current_block_exact_bytes() {
+        use crate::conflict_engine::plan_auto_resolution;
+        for (ours, base, theirs, chosen) in [
+            ("old\n", Some("old\n"), "new\n", Some("new\n")),
+            ("mine\n", Some("old\n"), "old\n", Some("mine\n")),
+            ("exact\r\n", None, "exact\r\n", Some("exact\r\n")),
+            ("elsewhere\n", None, "different\n", None),
+            ("elsewhere\n", Some("not here\n"), "different\n", None),
+            ("old\n", Some("old\r\n"), "new\n", None),
+            ("code\n", Some("code\n"), "  code\n", None),
+            ("", Some(""), "inserted\n", None),
+            ("deleted\n", Some("deleted\n"), "", None),
+            ("", None, "", None),
+        ] {
+            let ancestor = base.map(|b| format!("||||||| base\n{b}")).unwrap_or_default();
+            let content = format!("elsewhere\n<<<<<<< h\n{ours}{ancestor}=======\n{theirs}>>>>>>> r\nend");
+            let (r, out) = plan_auto_resolution("notes.txt", &content);
+            assert_eq!(r.resolved_blocks, u32::from(chosen.is_some()), "{content:?}");
+            assert_eq!(out, chosen.map(|c| format!("elsewhere\n{c}end")));
+        }
     }
 
     #[test]
     fn test_auto_resolve_protected_file() {
-        use crate::conflict_engine::auto_resolve_file;
-        let working = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> r\n";
-        let r = auto_resolve_file("proj.csproj", working, Some("base"));
-        assert!(r.skipped);
-        assert!(r.skip_reason.contains("工程文件保护"));
-    }
-
-    #[test]
-    fn test_auto_resolve_no_base() {
-        use crate::conflict_engine::auto_resolve_file;
-        let working = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> r\n";
-        let r = auto_resolve_file("a.txt", working, None);
-        assert!(r.skipped);
-        assert!(r.skip_reason.contains("无 base"));
-    }
-
-    #[test]
-    fn test_auto_resolve_real_conflict_skipped() {
-        use crate::conflict_engine::auto_resolve_file;
-        let base = "a\nb\nc\n";
-        // 双方都改了 b 且内容都不在 base 中 → 需人工
-        let working = "a\n<<<<<<< HEAD\nLOCAL\n=======\nREMOTE\n>>>>>>> r\nc\n";
-        let r = auto_resolve_file("a.txt", working, Some(base));
-        assert_eq!(r.resolved_blocks, 0);
-        assert!(r.skipped);
+        let (r, out) = crate::conflict_engine::plan_auto_resolution("proj.csproj", "<<<<<<< H\nx\n=======\nx\n>>>>>>> r\n");
+        assert!(r.skipped && r.skip_reason.contains("工程文件保护") && out.is_none());
     }
 
     #[tokio::test]
@@ -372,12 +370,13 @@ mod tests {
         )
         .unwrap();
 
-        resolve_blocks_in_file(
-            f.to_str().unwrap(),
+        resolve_blocks_in_file_with_path(
+            &f,
             &[BlockChoice {
                 start_line: 2,
                 choice: "theirs".into(),
             }],
+            &std::fs::read_to_string(&f).unwrap(),
         )
         .unwrap();
 
@@ -397,12 +396,13 @@ mod tests {
         )
         .unwrap();
 
-        resolve_blocks_in_file(
-            f.to_str().unwrap(),
+        resolve_blocks_in_file_with_path(
+            &f,
             &[BlockChoice {
                 start_line: 1,
                 choice: "both".into(),
             }],
+            &std::fs::read_to_string(&f).unwrap(),
         )
         .unwrap();
 
@@ -445,49 +445,30 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_blocks_partial_keeps_unresolved_raw() {
-        let dir = std::env::temp_dir().join(format!("codemgr_partial_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let content = "head\n<<<<<<< HEAD\nours A\n=======\ntheirs A\n>>>>>>> x\n<<<<<<< ours\nours B\n||||||| base\nbase B\n=======\ntheirs B\n>>>>>>> theirs\ntail\n";
-        let f = dir.join("c.txt");
-        std::fs::write(&f, content).unwrap();
-        resolve_blocks_in_file(
-            f.to_str().unwrap(),
-            &[BlockChoice {
-                start_line: 2,
-                choice: "theirs".into(),
-            }],
-        )
-        .unwrap();
-        let out = std::fs::read_to_string(&f).unwrap();
-        assert_eq!(
-            out,
-            "head\ntheirs A\n<<<<<<< ours\nours B\n||||||| base\nbase B\n=======\ntheirs B\n>>>>>>> theirs\ntail\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn test_manual_rejects_incomplete_invalid_duplicate_unknown_choices_and_stale_snapshot() {
+        let f = std::env::temp_dir().join(format!("codemgr_stale_{}.txt", std::process::id()));
+        let block = "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n";
+        let content = block.repeat(2);
+        let choice = |start_line, s: &str| BlockChoice {start_line, choice: s.into()};
+        for choices in [vec![], vec![choice(1,"ours")], vec![choice(1,"ours"), choice(1,"both")],
+                        vec![choice(1,"ours"), choice(6,"bad")], vec![choice(1,"ours"), choice(7,"both")]] {
+            std::fs::write(&f, &content).unwrap();
+            assert!(resolve_blocks_in_file_with_path(&f, &choices, &content).is_err());
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), content);
+        }
+        std::fs::write(&f, "external edit").unwrap();
+        assert!(resolve_blocks_in_file_with_path(&f, &[choice(1,"ours"), choice(6,"theirs")], &content).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "external edit");
+        std::fs::remove_file(&f).unwrap();
     }
 
     #[test]
-    fn test_auto_resolve_partial_keeps_remaining_conflict() {
-        use crate::conflict_engine::auto_resolve_file;
-        let dir = std::env::temp_dir().join(format!("codemgr_auto_partial_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = "alpha\nbravo\ncharlie\n";
-        // 第 1 块：ours 段 = base 内容（且足够长，避免短行保护）→ 取传入；第 2 块：双方都改 → 人工
-        let working = "alpha\n<<<<<<< HEAD\nbravo\n=======\nBRAVO\n>>>>>>> r\n<<<<<<< HEAD\nXXXXX\n=======\nYYYYY\n>>>>>>> r\ncharlie\n";
-        let f = dir.join("p.txt");
-        std::fs::write(&f, working).unwrap();
-        let r = auto_resolve_file(f.to_str().unwrap(), working, Some(base));
-        assert_eq!(r.total_blocks, 2);
-        assert_eq!(r.resolved_blocks, 1);
-        assert!(r.skipped, "部分解决必须标记 skipped（文件仍处于冲突状态）");
-        assert!(r.skip_reason.contains("仍有 1 块"), "reason: {}", r.skip_reason);
-        let out = std::fs::read_to_string(&f).unwrap();
-        assert!(out.starts_with("alpha\nBRAVO\n"), "已解决块应写回：{out}");
-        assert!(
-            out.contains("<<<<<<< HEAD\nXXXXX\n=======\nYYYYY\n>>>>>>> r"),
-            "未解决块的原标记必须完整保留：{out}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn test_auto_partial_preserves_remaining_bytes_and_mixed_eol() {
+        let untouched = "<<<<<<< a\nXXXXX\r\n||||||| b\nZ\n=======\r\nYYYYY\n>>>>>>> r\r\n尾部";
+        let working = format!("\u{feff}α\r\ncontext\n<<<<<<< H\nold\r\n||||||| b\nold\r\n=======\r\nNEW\n>>>>>>> r\n{untouched}");
+        let (r, out) = crate::conflict_engine::plan_auto_resolution("p.txt", &working);
+        assert_eq!((r.total_blocks, r.resolved_blocks), (2,1));
+        assert!(r.skipped && r.skip_reason.contains("仍有 1 块"));
+        assert_eq!(out.unwrap(), format!("\u{feff}α\r\ncontext\nNEW\n{untouched}"));
     }
 }
